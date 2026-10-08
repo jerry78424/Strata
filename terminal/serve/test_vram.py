@@ -15,8 +15,8 @@ from serve.test_lifecycle import ResidentEngine
 
 
 class VramEngine(ResidentEngine):
-    """The resident test engine with an elastic cache: VRAM n frees what the reserve asks for, None takes the
-    start's (700 MiB)."""
+    """The resident test engine with an elastic cache: VRAM n frees what the reserve asks for, bare (None) takes
+    the cache back to full (no reserve - our bare-VRAM change)."""
     def __init__(self, tok, elastic=True):
         super().__init__(tok)
         self.elastic, self.calls, self.devices = elastic, [], []
@@ -27,7 +27,7 @@ class VramEngine(ResidentEngine):
         self.devices.append(device)
         if not self.elastic:
             raise ValueError("VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)")
-        r = 700 if reserve_mib is None else reserve_mib
+        r = 0 if reserve_mib is None else reserve_mib
         out = {"reserve_mib": r, "expert_slots": max(100, 4000 - r), "expert_cache_mib": max(500, 6000 - r),
                "expert_cache_full_mib": 6000, "vram_free_mib": r, "prompt_chunk": 4096}
         if device is not None:
@@ -127,7 +127,7 @@ class Route(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertEqual(body["expert_cache_mib"], 2000)
         self.assertEqual(self.request("/v1/status")[1]["vram"]["expert_cache_mib"], 2000)
-        code, body = self.request("/v1/vram", {"reserve_mib": None})   # back to the start's reserve
+        code, body = self.request("/v1/vram", {"reserve_mib": None})   # back to the full cache
         self.assertEqual(code, 200)
         self.assertEqual(self.engine.calls, [4000, None])
 

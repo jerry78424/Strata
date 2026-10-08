@@ -19926,8 +19926,10 @@ int main(int argc, char** argv) {
             }
         };
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
-            // Grammar (back-compat kept): `VRAM` = every card to start reserve; `VRAM <reserve_mib>` = every card;
-            // `VRAM <reserve_mib> <dev>` = ONE card only (CUDA device id).
+            // Grammar (back-compat kept): `VRAM` = every card back to the FULL start-up cache (our bare-VRAM change:
+            // alone it keeps no reserve, so it also maps the short tail segment a grow keeping a reserve would leave
+            // unmapped forever - #805); `VRAM <reserve_mib>` = every card; `VRAM <reserve_mib> <dev>` = ONE card only
+            // (CUDA device id).
             std::vector<std::string> tk;
             { std::string t; for (char ch : (cmd.size() > 4 ? cmd.substr(4) : std::string()))
                   if (ch == ' ' || ch == '\t') { if (!t.empty()) { tk.push_back(t); t.clear(); } } else t += ch;
@@ -19937,9 +19939,9 @@ int main(int argc, char** argv) {
                 for (char ch : x) if (ch < '0' || ch > '9') return false;
                 return true;
             };
-            long long reserve = o.vram_reserve_mib;
+            long long reserve = 0;   // bare: no reserve - back to the full start-up cache (the reserve sizes the explicit forms only)
             int dev_sel = -1;
-            if (tk.empty()) { /* bare: start reserve, every card */ }
+            if (tk.empty()) { /* bare: every card back to its full start-up size */ }
             else if (tk.size() == 1 && is_nonneg_int(tk[0])) { reserve = std::strtoll(tk[0].c_str(), nullptr, 10); }
             else if (tk.size() == 2 && is_nonneg_int(tk[0]) && is_nonneg_int(tk[1])) {
                 reserve = std::strtoll(tk[0].c_str(), nullptr, 10);
@@ -20003,6 +20005,7 @@ int main(int argc, char** argv) {
                 } else if (mapped < cd.c->full_bytes()) {
                     std::string gerr;
                     if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
+                    if (tk.empty()) note += " (VRAM alone: back to the full start-up size)";
                     const int64_t live = cd.c->slots();
                     std::vector<std::pair<int32_t, int32_t>> keep_out;
                     for (const auto& [i, slot] : vram_evicted) {

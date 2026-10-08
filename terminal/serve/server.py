@@ -1505,8 +1505,9 @@ class StrataEngine:
 
     def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
-        expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
-        started with.  -> the engine's figures (expert_slots, expert_cache_mib, vram_free_mib, ...); raises ValueError
+        expert cache until that much VRAM is free, or grows it back when more is free; None: back to the full
+        start-up cache (alone it keeps no reserve - our bare-VRAM change).  -> the engine's figures (expert_slots,
+        expert_cache_mib, vram_free_mib, ...); raises ValueError
         with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
         if not self.alive():
             raise EngineDied("the engine is not running")
@@ -5561,8 +5562,9 @@ class Service:
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
     def vram(self, reserve_mib: int | None, device: int | None = None) -> dict:
-        """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
-        started with), applied between requests - a request that is running finishes first (up to wait_s).  Only an
+        """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: back to the full start-up
+        cache - bare VRAM keeps no reserve), applied between requests - a request that is running finishes first
+        (up to wait_s).  Only an
         engine started with --vram-elastic (the config's "vram_elastic": true) can do it; it never resizes on its own.
         An unloaded engine applies it when it loads.  -> {"status": ..., and the engine's figures}."""
         if not hasattr(self.engine, "vram") or (self.loaded() and not self._engine_has_vram_command()):

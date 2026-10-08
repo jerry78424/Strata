@@ -91,7 +91,9 @@ expert outside the cache), but I have not run a fault-injection test of these tw
    given back are computed on the CPU, so answers keep coming, slower (RTX 5070, Q2_0: decode 44 to 33 tok/s with 4.3
    GiB given back; the call took 78 ms).
 2. The other program runs and ends.
-3. `{"reserve_mib": null}` (or a smaller number): the cache grows back as far as the free VRAM allows. Growing back puts
+3. `{"reserve_mib": null}` (bare `VRAM`; a smaller number keeps that much): the cache grows back to its **full
+   start-up size** as far as the free VRAM allows - alone it keeps no reserve, so it also maps the short tail segment
+   a reserve-sized grow would leave unmapped. Growing back puts
    the same experts in the same slots (token for token the answers from before the shrink in the DETAILS measurement);
    where the adaptive tier already brought an expert back, the layer's most-routed missing expert takes the slot **(code)**.
    Check `expert_cache_mib` against `expert_cache_full_mib` to know it is whole again.
