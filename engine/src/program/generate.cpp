@@ -11445,6 +11445,32 @@ int main(int argc, char** argv) {
                          (long long) (g.n_layers * g.n_expert));
         }
     }
+    // the profile's pairs, hottest first, up to cap_bytes - one sizing function for every direction the fit
+    // loop moves the cache (a shrink and taking a surplus back rebuild the same list, just longer).
+    auto profile_slots_upto = [&](int64_t cap_bytes) -> std::vector<int64_t> {
+        std::vector<int64_t> v;
+        if (profile.empty()) return v;
+#if defined(STRATA_HAVE_Q4S)
+        const auto& lay = strata::kernels::cpu::expert_layout();
+#endif
+        uint64_t used = 0;
+        for (const auto& pr : profile) {
+#if defined(STRATA_HAVE_Q4S)
+            // Q4S (.strata): the per-pair blob is the slot - the same q4s sizing the first sizing loop uses
+            const int64_t sb = lay.sk ? (int64_t) lay.blob_bytes(pr.first, pr.second) : (int64_t) nib::slot_bytes(pr.first);
+            const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
+            if (used + b > (uint64_t) (cap_bytes > 0 ? cap_bytes : 0)) break;
+            used += b;
+            v.push_back(sb);
+#else
+            const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
+            if (used + b > (uint64_t) (cap_bytes > 0 ? cap_bytes : 0)) break;
+            used += b;
+            v.push_back((int64_t) nib::slot_bytes(pr.first));
+#endif
+        }
+        return v;
+    };
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -11478,25 +11504,11 @@ int main(int argc, char** argv) {
         // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
-        uint64_t used = 0;
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
-        for (const auto& pr : profile) {
-#if defined(STRATA_HAVE_Q4S)
-            const int64_t sb = lay.sk ? (int64_t) lay.blob_bytes(pr.first, pr.second) : (int64_t) nib::slot_bytes(pr.first);
-            const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-            if (used + b > cap) break;
-            used += b;
-            sized_slots.push_back(sb);
-#else
-            const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
-            if (used + b > cap) break;
-            used += b;
-            sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
-#endif
-        }
+        sized_slots = profile_slots_upto((int64_t) cap);
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
@@ -11718,15 +11730,12 @@ int main(int argc, char** argv) {
                 o.expert_cache = (int) sized_slots.size();
                 return true;
             }
-            if (!sized_slots.empty()) {
-                int64_t used = 0;
-                size_t keep = 0;
-                while (keep < sized_slots.size() &&
-                       used + strata::core::ExpertCache::slot_stride(sized_slots[keep], slot_guard) <= keep_bytes)
-                    used += strata::core::ExpertCache::slot_stride(sized_slots[keep++], slot_guard);
-                sized_slots.resize(keep);
-                o.expert_cache = (int) keep;
-            } else {
+            if (!profile.empty()) {
+                // Rebuild from the profile rather than only trimming: the fit loop also GROWS with this
+                // (a neighbor's VRAM came back before the load settled - take it back, same hottest-first list).
+                sized_slots = profile_slots_upto(keep_bytes);
+                o.expert_cache = (int) sized_slots.size();
+            } else if (!sized_slots.empty()) {
                 o.expert_cache = (int) (keep_bytes / (int64_t) strata::kernels::cpu::expert_layout().max_blob);
             }
             if (o.expert_cache <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
@@ -11742,11 +11751,16 @@ int main(int argc, char** argv) {
         // allocation is not resident until it is touched, and the free figure read before it can be ~1 GB too
         // high.  A cache sized from it filled the card to 0 MiB, the driver then paged, and a request that needed a
         // page back while the verify graph spun on a host flag never finished.  So the slots are zeroed and the
-        // free figure read again; while it is short of the reserve the cache is reopened smaller.
+        // free figure read again; the cache is then reopened to whatever leaves the reserve free - SMALLER when
+        // short, LARGER when the read left more than the reserve (measured 2026-10-11 on an RTX 5090: with another
+        // program holding 4-6.5 GiB the old one-way loop gave back 1 GiB, 1 GiB, then a quarter of the cache and
+        // settled with 2.9-7.9 GiB of the card empty instead of the reserve - a quarter jump cannot land on the
+        // reserve. Precise steps both ways land where the quiet-card load lands: the VRAM left after the load is
+        // the reserve, whatever else is using the card).  A grow that the driver cannot back shrinks back on the
+        // next read; the profile's pairs stay the ceiling.
         // STRATA_TEST_CACHE_FAIL=N: the first N opens fail as an out-of-commit cudaMalloc does (tests the retry)
         int fake_fails = std::getenv("STRATA_TEST_CACHE_FAIL") ? std::atoi(std::getenv("STRATA_TEST_CACHE_FAIL")) : 0;
         int failed = 0;
-        int zero_reads = 0;
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
             if (fake_fails > 0) {
@@ -11783,7 +11797,7 @@ int main(int argc, char** argv) {
 #endif
                 return 1;
             }
-            if (!auto_cache || attempt - failed >= 6) break;
+            if (!auto_cache || attempt - failed >= 12) break;
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
@@ -11791,24 +11805,48 @@ int main(int argc, char** argv) {
             // #6128: include mtp_bind, owned prefill buffers, and unpriced late allocations (cuBLAS, verify, graph
             // capture) in `want` so shrinking stops ONLY when post-load free VRAM stays >= vram_reserve_mib!
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b;
-            // 32 MiB under WDDM (0 before 0.2.21): the slot count rounds down, so the free figure after the write is a few MiB under `want` by
-            // construction (902 against 904 MiB on the RTX 5070), and a shortage of 2 MiB then took a 64 MiB margin plus a re-write of the cache
-            const int64_t slack = wddm_discrete ? (32ll << 20) : (64ll << 20);
             g_cache_free_after_write_mib.store((int64_t) (free_b >> 20));
             g_cache_priced_bound_mib.store((pipe_first + post_cache_extra_b - post_cache_late_b) >> 20);
             g_cache_priced_late_mib.store(post_cache_late_b >> 20);
-            if ((int64_t) free_b >= want - slack) break;
-            // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
-            // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
-            int64_t give = want - (int64_t) free_b + (64ll << 20);
-            if (free_b < ((size_t) 16 << 20))
-                give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
-            const int64_t keep_bytes = xcache.bytes() - give;
-            std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %d MiB + %lld MiB post-cache); "
-                                 "shrinking the expert cache\n", (long long) (free_b >> 20), (long long) (want >> 20),
-                         o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
+            const int64_t slack = 256ll << 20;   // the free figure read after a GiB-scale rewrite jitters by ~150
+                                                 // MiB on Windows (measured 2026-10-11: 921 then 765 with nothing
+                                                 // else on the card); a band tighter than that oscillates
+            const int64_t below = wddm_discrete ? (32ll << 20) : slack;   // #6128 + the 0.2.21 WDDM finding:
+                                                 // on a WDDM discrete card the slot count rounds down, so the
+                                                 // free figure after the write is a few MiB under `want` by
+                                                 // construction (902 against 904 MiB on the RTX 5070) - the
+                                                 // band's lower edge keeps that 32 MiB tolerance so the
+                                                 // rounding is not read as a shortage (the shrink step lands
+                                                 // at want + slack either way)
+            if ((int64_t) free_b >= want - below && (int64_t) free_b <= want + slack) break;
+            int64_t keep_bytes;
+            const int prev_slots = o.expert_cache;
+            if ((int64_t) free_b < want - below) {
+                // short of the reserve: give back exactly the shortfall (a figure of 0 under WDDM means "at least
+                // 0"; the precise step plus this loop's re-read is what lands on the reserve - the old 1 GiB /
+                // quarter jumps over-shot it by GiB once another program held VRAM, measured 2026-10-11)
+                keep_bytes = xcache.bytes() - (want - (int64_t) free_b + slack);
+                std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: "
+                                     "reserve %d MiB + %lld MiB post-cache); shrinking the expert cache\n",
+                             (long long) (free_b >> 20), (long long) (want >> 20),
+                             o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
+            } else {
+                // more than the reserve free once the slots are written: take the surplus back (the card holds a
+                // figure the load did not see at first - or gave some back while this loop ran)
+                const int64_t take = (int64_t) free_b - want - slack;
+                if (take < (128ll << 20)) break;   // a hair over the band edge is inside the read jitter (measured
+                                                    // 2026-10-11: 956 MiB, the edge itself, re-opened 12 times for it)
+                keep_bytes = xcache.bytes() + take;
+                std::fprintf(stderr, "strata generate: %lld MiB free once the slots are written, over the reserve of "
+                                     "%d MiB: taking the surplus back into the expert cache\n",
+                             (long long) (free_b >> 20), o.vram_reserve_mib);
+            }
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
+            // the same slot count (at the profile's ceiling, or a step smaller than one slot): let the loop top
+            // RE-OPEN it and settle - breaking here would leave the cache closed and the model with no VRAM tier
+            // (measured 2026-10-11: breaking after close gave "expert cache 0 slots" and a serve restart loop).
+            if (o.expert_cache == prev_slots && o.expert_cache > 0) continue;
         }
         if (failed > 0 && o.expert_cache > 0)
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
