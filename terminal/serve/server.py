@@ -8608,7 +8608,7 @@ def make_handler(svc: Service):
                     r = req.get("reserve_mib")
                     d = req.get("device")                     # per-GPU (#533): free only this CUDA card; null/absent: every card.
                     if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):
-                        raise ValueError("reserve_mib: a whole number of MiB (0 or more), or null for the start's")
+                        raise ValueError("reserve_mib: a whole number of MiB (0 or more), or null for the full start-up cache")
                     if d is not None and (isinstance(d, bool) or not isinstance(d, int) or d < 0):
                         raise ValueError("device: a CUDA device index (0 or more), or null for every card")
                     if d is not None and r is None:

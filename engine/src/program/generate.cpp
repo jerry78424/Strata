@@ -11735,7 +11735,10 @@ int main(int argc, char** argv) {
                 // (a neighbor's VRAM came back before the load settled - take it back, same hottest-first list).
                 sized_slots = profile_slots_upto(keep_bytes);
                 o.expert_cache = (int) sized_slots.size();
-            } else if (!sized_slots.empty()) {
+            } else {
+                // uniform cache without a profile: the same max_blob division that sized it (no sized
+                // list exists to trim); without this the shrink direction left the size unchanged and
+                // the fit loop spun to its attempt cap with the cache still over-sized.
                 o.expert_cache = (int) (keep_bytes / (int64_t) strata::kernels::cpu::expert_layout().max_blob);
             }
             if (o.expert_cache <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }

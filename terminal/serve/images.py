@@ -683,7 +683,7 @@ def _give_back(svc, gen: ImageGen, policy: str, restore) -> None:
     eng = svc.engine
     if restore == "shrunk":
         try:
-            eng.vram(svc.vram_reserve)               # the reserve asked for last (None: the start's)
+            eng.vram(svc.vram_reserve)               # the reserve asked for last (None: the full start-up cache)
         except Exception as e:                       # noqa: BLE001
             gen._say(f"image job: the expert cache did not grow back ({e}); POST /v1/vram can retry")
     elif policy == "unload" and restore:
