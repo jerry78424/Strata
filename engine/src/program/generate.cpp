@@ -2018,6 +2018,58 @@ void drive_pool_split_invariant(void* u, const float* x, const int32_t* ids, int
     drive_pool_split_impl(u, x, ids, n, k, out, l, strata::kernels::cpu::NativeArithmetic::WindowInvariant);
 }
 
+/// STRATA_DUMP_WINDOW_LOGITS=<path>: the KLD measurement's per-window dump (generate mode writes <path>,
+/// --serve one file <path>.<n> per request, as STRATA_DUMP_FIRST_LOGITS does).  A record is one decode
+/// window: the rows that PRODUCED its committed tokens (0..a; the rows past `a` are conditioned on rejected
+/// drafts and compare as nothing) plus the tail-skip counters they were computed under.
+/// The rows live in the verifier's head buffer only until the next run() (verify.hpp: "Valid after run()"),
+/// so the caller takes them after the accept count is known and before the next window.  The counters are
+/// written cumulated and diffed by the reader (tools/window_logits_read.py).
+/// OFF unless the env names a path: the default path pays nothing, and the rows are read-only copies - the
+/// dump cannot change an answer, only add one device->host copy per committed token to the window it slows.
+struct WindowLogits {
+    std::FILE* f = nullptr;
+    bool tried = false;
+    std::vector<float> row;
+    bool begin(const std::string& path, int64_t vocab) {
+        close();
+        tried = true;
+        if (vocab <= 0) return false;
+        f = std::fopen(path.c_str(), "wb");
+        if (f == nullptr) {
+            std::fprintf(stderr, "strata: STRATA_DUMP_WINDOW_LOGITS: cannot write %s\n", path.c_str());
+            return false;
+        }
+        row.resize((size_t) vocab);
+        const int32_t hdr[2] = { 0x44474C57, (int32_t) vocab };   // 'WLGD', then the row width in floats
+        if (std::fwrite(hdr, sizeof hdr, 1, f) != 1) { close(); return false; }
+        return true;
+    }
+    void ensure(const char* path, int64_t vocab) { if (!tried) begin(path, vocab); }
+    void close() { if (f != nullptr) { std::fclose(f); f = nullptr; } }
+    /// one record: int64 round, int64 pos0 (the context position of row 0), int32 T, int32 a, int32 exact,
+    /// int32 pad, int64 tail_experts, int64 tail_held, int64 tail_skipped, then a+1 rows of vocab float32.
+    /// exact and tail_held are always 0 since 2026-12-15: the structure gate they counted was retired with its
+    /// custom commit, and the slots stay so the reader (tools/window_logits_read.py) parses the same layout.
+    void window(int64_t round, int64_t pos0, int T, int a, const strata::core::Verifier& ver,
+                const strata::core::ExpertDispatch& d) {
+        if (f == nullptr) return;
+        const int32_t m[4] = { T, a, 0, 0 };
+        const int64_t c[3] = { d.tail_experts, 0, d.tail_skipped };
+        bool ok = std::fwrite(&round, sizeof round, 1, f) == 1 && std::fwrite(&pos0, sizeof pos0, 1, f) == 1 &&
+                  std::fwrite(m, sizeof m, 1, f) == 1 && std::fwrite(c, sizeof c, 1, f) == 1;
+        for (int t = 0; ok && t <= a; ++t)
+            ok = ver.copy_logits(t, row.data()) &&
+                 std::fwrite(row.data(), sizeof(float), row.size(), f) == row.size();
+        if (!ok) {
+            std::fprintf(stderr, "strata: STRATA_DUMP_WINDOW_LOGITS: write failed, the dump stops here\n");
+            close();
+            return;
+        }
+        std::fflush(f);
+    }
+};
+
 /// Layer split across GPUs: a later stage on its own device, with its own copy of the dense weights, a session, an
 /// expert cache for its layers, a verify window and a prompt path; the last one also holds the head (the drafter
 /// lives on its device too).
@@ -30608,6 +30660,12 @@ int main(int argc, char** argv) {
                                                        outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1;
+                if (static const char* wl_env = std::getenv("STRATA_DUMP_WINDOW_LOGITS"); wl_env != nullptr) {
+                    static WindowLogits wl;
+                    static int wl_n = 0;
+                    if (first_window) wl.begin(std::string(wl_env) + "." + std::to_string(wl_n++), ver.vocab());
+                    wl.window(rounds, p, T, a, ver, drive.d);
+                }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -33375,6 +33433,11 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata generate: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", fl);
                     if (f) std::fclose(f);
                 }
+            }
+            if (static const char* wl_env = std::getenv("STRATA_DUMP_WINDOW_LOGITS"); wl_env != nullptr) {
+                static WindowLogits wl;
+                wl.ensure(wl_env, ver.vocab());
+                wl.window(rounds, p, T, a, ver, drive.d);
             }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
