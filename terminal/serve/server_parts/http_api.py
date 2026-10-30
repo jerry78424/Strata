@@ -407,8 +407,12 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
             value = int(value)
         elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+            if not isinstance(value, bool) and value != "auto":
+                raise ValueError('experimental_speed_projection: true, false or "auto"')
+        elif key == "cvec_threshold":
+            if not number or not math.isfinite(value):
+                raise ValueError("cvec_threshold: a finite number (the cvec auto gate, e.g. -0.9)")
+            value = float(value)
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p") else value
@@ -580,9 +584,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.strata_tune={value!r}: expected an object")
             out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus")}
         elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
+            if not isinstance(value, bool) and value != "auto":
+                raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true, "
+                                 'false or "auto" (the default for requests that leave it out, when the engine has '
+                                 "the vector)")
             out[key] = value
         elif key == "loop_passes":
             if not number or not math.isfinite(float(value)) or value != int(value) or int(value) < 1:
@@ -596,6 +601,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config sampling.loop_cd_thinking={value!r}: expected true or false")
             out[key] = value
+        elif key == "cvec_threshold":
+            if not number or not math.isfinite(value):
+                raise SystemExit(f"[strata] config sampling.cvec_threshold={value!r}: expected a finite number "
+                                 "(the cvec auto gate, e.g. -0.9)")
+            out[key] = float(value)
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
