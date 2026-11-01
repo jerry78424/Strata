@@ -260,6 +260,106 @@ int main() {
             check(worst < 1e-3, "the dots are of the written row (what the steer would have removed)");
         }
         cudaFree(dR2);
+        // ---- 5b. dump (the extraction tap): flag 2 with the tap on stores the matched row's full h, nothing changes
+        std::printf("dump\n");
+        {
+            const int64_t tgt = 2;
+            const int64_t sentinel = (kLayer + 1) % L;   // left unlaunched in the coverage case below
+            float* dR3 = dalloc<float>(R.size());
+            k::cvec_measure_reset();
+            k::cvec_dump_reset();
+            k::cvec_measure_set_target(tgt);
+            k::cvec_set_enabled(2);        // flag 2 BEFORE arming: cvec_dump_enable refuses to arm under any
+            k::cvec_dump_enable(true);     // other flag, and the prefill launch gate reads the bundle under flag 2
+            // the launch-opening mechanism itself: arming must hand out a live bundle OUTSIDE the loaded range
+            // (the prefill.cpp gate is covers(l) || cvec_dump_tap(); cvec_apply launches whatever layer it is
+            // handed, so without this assertion a regression that closes the bundle would keep passing below)
+            check(k::cvec_dump_tap() != nullptr, "arming the tap under flag 2 opens the store bundle for every layer");
+            check(k::cvec().covers(kLayer) && !k::cvec().covers(sentinel) && !k::cvec().covers(0),
+                  "arming does NOT touch covers(): the loaded range is never mutated");
+            up(dR3, R);
+            k::cvec_apply(dR3, kLayer, T, D, dbo, N, dinj, HC, true, nullptr, 0);
+            ck(cudaDeviceSynchronize(), "dump");
+            std::vector<float> mean, n2;
+            check(k::cvec_dump_read(mean, n2) && n2.size() == (size_t) L * HC * N && mean.size() == (size_t) L * HC * N,
+                  "cvec_dump_read returns n_layers * hc * n_embd for both pools");
+            const std::vector<float> written = down(dR3, R.size());   // the written residual: the tap must store exactly this
+            double worst = 0.0, worst_mean = 0.0;
+            bool others_zero = true;
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t c = 0; c < HC; ++c)
+                    for (int64_t j = 0; j < N; ++j) {
+                        const size_t i = (size_t) ((l * HC + c) * N + j);
+                        if (l == kLayer) {
+                            worst = std::fmax(worst, std::fabs(n2[i] - written[(size_t) (tgt * D + c * N + j)]));
+                            double acc = 0.0;
+                            for (int64_t t = 0; t < T; ++t) acc += (double) written[(size_t) (t * D + c * N + j)];
+                            worst_mean = std::fmax(worst_mean, std::fabs(mean[i] - (float) (acc / (double) T)));
+                        } else if (n2[i] != 0.0f || mean[i] != 0.0f) others_zero = false;
+                    }
+            std::printf("    dump: max |h - written| %.3g, max |mean - host mean| %.3g\n", worst, worst_mean);
+            check(worst == 0.0, "the matched row's stored h equals the written residual per stream, bit for bit");
+            check(worst_mean < 1e-4, "the mean pool equals the host average over every prefill row (atomic-order tolerance)");
+            check(others_zero, "an unstored layer reads back 0 in both pools");
+            // full coverage: with the tap armed, EVERY layer must launch and store even when the loaded
+            // vector covers only kLayer; the sentinel layer stays unlaunched to prove the zero and the count.
+            const std::vector<float> pre = down(dR3, R.size());   // write=false applies: R is stored as-is per layer
+            k::cvec_dump_reset();
+            for (int64_t l = 0; l < L; ++l)
+                if (l != sentinel) k::cvec_apply(dR3, l, T, D, nullptr, 0, nullptr, 0, false, nullptr, 0);
+            ck(cudaDeviceSynchronize(), "dump-cover");
+            check(k::cvec_dump_coverage() == (int) L - 1, "coverage counts exactly the launched layers");
+            std::vector<float> mean2, n2b;
+            bool got2 = k::cvec_dump_read(mean2, n2b);
+            check(got2, "read after the full-coverage dump");
+            double w2 = 0.0, wm2 = 0.0;
+            bool sentinel_zero = true;
+            for (int64_t l = 0; l < L && got2; ++l)
+                for (int64_t c = 0; c < HC; ++c)
+                    for (int64_t j = 0; j < N; ++j) {
+                        const size_t i = (size_t) ((l * HC + c) * N + j);
+                        if (l == sentinel) { if (n2b[i] != 0.0f || mean2[i] != 0.0f) sentinel_zero = false; continue; }
+                        w2 = std::fmax(w2, std::fabs(n2b[i] - pre[(size_t) (tgt * D + c * N + j)]));
+                        double acc = 0.0;
+                        for (int64_t t = 0; t < T; ++t) acc += (double) pre[(size_t) (t * D + c * N + j)];
+                        wm2 = std::fmax(wm2, std::fabs(mean2[i] - (float) (acc / (double) T)));
+                    }
+            std::printf("    dump-cover: max |h - R| %.3g, max |mean - host mean| %.3g (sentinel %lld)\n", w2, wm2, (long long) sentinel);
+            check(w2 == 0.0, "every launched layer stores the row bit-for-bit (full coverage under a restricted vector)");
+            check(wm2 < 1e-4, "every launched layer's mean matches the host row average");
+            check(sentinel_zero, "the unlaunched sentinel layer reads back 0 in both pools");
+            // suffix window + row-count integrity: the last-K rows get their own pool, and every
+            // launched (layer, stream) counter must hold exactly the T prompt rows
+            k::cvec_dump_reset();
+            std::vector<float> suf0;
+            check(!k::cvec_dump_read_suf(suf0), "reset leaves the suffix window disarmed");
+            k::cvec_dump_set_suffix(T - 3);
+            for (int64_t l = 0; l < L; ++l)
+                k::cvec_apply(dR3, l, T, D, nullptr, 0, nullptr, 0, false, nullptr, 0);
+            ck(cudaDeviceSynchronize(), "dump-suf");
+            check(k::cvec_dump_coverage() == (int) L, "full launch coverage with the suffix window armed");
+            int mn = -1, mx = -1;
+            k::cvec_dump_rowstats(mn, mx);
+            check(mn == (int) T && mx == (int) T, "rowstats: every (layer, stream) counted exactly the T prompt rows");
+            std::vector<float> suf;
+            check(k::cvec_dump_read_suf(suf) && suf.size() == (size_t) L * HC * N, "the suffix pool reads back at full size");
+            double ws = 0.0;
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t c = 0; c < HC; ++c)
+                    for (int64_t j = 0; j < N; ++j) {
+                        const size_t i = (size_t) ((l * HC + c) * N + j);
+                        double acc = 0.0;
+                        for (int64_t t = T - 3; t < T; ++t) acc += (double) pre[(size_t) (t * D + c * N + j)];
+                        ws = std::fmax(ws, std::fabs(suf[i] - (float) (acc / 3.0)));
+                    }
+            std::printf("    dump-suf: max |suf - host last-3 mean| %.3g\n", ws);
+            check(ws < 1e-4, "the suffix pool equals the host average over the last 3 rows only");
+            cudaFree(dR3);
+            k::cvec_dump_enable(false);
+            check(k::cvec_dump_tap() == nullptr, "disabling the tap closes the store bundle");
+            check(k::cvec().covers(kLayer) && !k::cvec().covers(sentinel) && !k::cvec().covers(0),
+                  "the loaded steering range is exactly what it was before arming (never mutated)");
+        }
         k::cvec_measure_set_target(-1);
         k::cvec_set_enabled(1);   // back to the steered default the add section expects
     }

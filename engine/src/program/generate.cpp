@@ -1668,6 +1668,14 @@ void usage() {
                  "                       direction dots (over the steered layers, on the last token prefill read) falls to\n"
                  "                       F or below; this model refuses on the negative side, e.g. -0.9 (default = log\n"
                  "                       only); a request may override it (GENI cvec_thresh=F, serve cvec_threshold)\n"
+                   "  STRATA_CVEC_DUMP=DIR  env: enable the activation tap - a request (GENI cvec_dump=1, serve\n"
+                   "                       cvec_dump) stores its prefill residual to DIR/<cvec_dump_tag>.f32 (mean over\n"
+                   "                       every batched prefill row - rows 0..n-2, the mean-method recipe),\n"
+                   "                       DIR/<cvec_dump_tag>@n2.f32 (the gate's row n-2) and\n"
+                   "                       DIR/<cvec_dump_tag>@s16.f32 (the mean over the suffix rows [n-16, n-2], the\n"
+                   "                       decision tail undiluted by BOS/template rows) as n_layers x hc x n_embd\n"
+                   "                       float32, for control-vector extraction; every layer regardless of the loaded\n"
+                   "                       vector; off unless the env is set; prefill-only, never steers\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -24222,6 +24230,8 @@ int main(int argc, char** argv) {
 #endif
             float req_cvec_thresh = 0.0f;   // GENI cvec_thresh=F: this request's own gate threshold (serve: the shared "cvec_threshold" cell)
             bool req_cvec_thresh_set = false;
+            int req_cvec_dump = 0;   // GENI cvec_dump=1: the activation tap - store the matched prefill row's h (needs STRATA_CVEC_DUMP=<dir>); extraction, off by default
+            std::string req_cvec_dump_tag;   // GENI cvec_dump_tag=<id>: this request's dump file name stem
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
             int req_logprobs = -1;
@@ -24286,6 +24296,8 @@ int main(int argc, char** argv) {
                         const float tv = std::strtof(vp, &ve);
                         if (ve != vp) { req_cvec_thresh = tv; req_cvec_thresh_set = true; }
                     }
+                    else if (key == "cvec_dump") req_cvec_dump = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "cvec_dump_tag") req_cvec_dump_tag = tok.substr(eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
@@ -24581,19 +24593,36 @@ int main(int argc, char** argv) {
             };
             // [review] the conversation caches are keyed on the state their contents were computed in: an auto
             // request's PREFILL ran stock, so auto keys as stock (== 1, not != 0) and its steer verdict lives only
-            // in the device flag, set at the prefill->decode seam and dropped when the request ends.
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec == 1 : true;
+            // in the device flag, set at the prefill->decode seam and dropped when the request ends.  A tap request
+            // is the same: its prefill ran under flag 2 (bitwise the stock write) and its decode under flag 0, so it
+            // too keys as stock - a later steered request must not resume its checkpoint believing the vector was
+            // subtracted.  want_cvec is set after the batch guard, which can turn a tap request back into a steered one.
             bool cvec_auto = req_cvec == 2 && strata::kernels::cvec().loaded();
+            bool cvec_dump = req_cvec_dump && strata::kernels::cvec().loaded() &&
+                             [] { static const char* v = std::getenv("STRATA_CVEC_DUMP"); return v != nullptr && v[0] != '\0'; }() &&
+                             [] { static const char* v = std::getenv("STRATA_PIPELINE_SWITCH"); return v == nullptr; }();
+                             // STRATA_PIPELINE_SWITCH can re-open verify-window reads mid-request while the tap is
+                             // armed, and a window graph captured then bakes the pool POINTERS as kernel params -
+                             // a later replay after a pool free would store through freed memory. The tap refuses
+                             // that debug env outright; the request answers tap-inactive, loud to the driver.
+            if (cvec_dump) cvec_auto = false;   // a tap request is a MEASUREMENT: its decode runs stock (the seam
+                                                 // drops the flag to 0). The auto gate's verdict would STEER that
+                                                 // decode (the seam raises flag 1) and its measured dots are
+                                                 // discarded anyway - dead weight with a steering side effect
             bool cvec_win_used = false;   // a prompt part read through the verify windows never measures (those
                                           // graphs bake the measure target at capture): the gate stays stock
-            if (cvec_auto && o.batch > 1) {   // one device flag serves every slot: refuse, never silently steer
-                std::fprintf(stderr, "strata serve: cvec auto: batched -> stock\n");
+            if ((cvec_auto || cvec_dump) && o.batch > 1) {   // one device flag serves every slot: refuse, never silently steer
+                std::fprintf(stderr, "strata serve: cvec %s: batched -> %s\n", cvec_dump ? "tap" : "auto",
+                             (req_cvec == 1) ? "steered" : "stock");
                 cvec_auto = false;
+                cvec_dump = false;
             }
 #ifdef STRATA_WITH_LOOP
             const uint64_t want_loop_key =
                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
 #endif
+            const bool want_cvec = strata::kernels::cvec().loaded() ? (req_cvec == 1 && !cvec_dump) : true;
+            const bool cvec_measure_mode = cvec_auto || cvec_dump;   // both arm the flag-2 prefill row read
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
@@ -25810,13 +25839,29 @@ int main(int argc, char** argv) {
                 loop_key_cached = want_loop_key;
 #endif
             }
+            struct TapGuard {   // arming (below) to seam (restore) must not survive a throw or early return: a
+                                // left-armed tap keeps flag 2 (a later request steers nothing) and pollutes pools
+                bool armed = false;
+                ~TapGuard() { if (armed) { strata::kernels::cvec_dump_enable(false); strata::kernels::cvec_set_enabled(0); } }
+            } tap_guard;
             if (strata::kernels::cvec().loaded()) {
-                if (cvec_auto) {
+                if (cvec_measure_mode) {
                     // the measure pass: zero the dots and name the token the prefill will read last (n - 1 is the
                     // first window's alone); the seam reads the dots and puts the flag at the verdict
                     strata::kernels::cvec_measure_reset();
                     strata::kernels::cvec_measure_set_target(n >= 2 ? n - 2 : -1);
+                    if (cvec_dump) strata::kernels::cvec_dump_reset();
                     strata::kernels::cvec_set_enabled(2);
+                    if (cvec_dump) {
+                        // armed from the enable call on: the guard must cover it (pool allocation included) so a
+                        // throw between here and the seam cannot leave the tap armed under flag 2
+                        tap_guard.armed = true;
+                        strata::kernels::cvec_dump_enable(true);
+                        // the suffix window: the batched rows [n-16, n-2] (the decision tail; the final prompt
+                        // token's row belongs to the verify windows and is not tapped) get their own pool,
+                        // undiluted by BOS/template rows
+                        strata::kernels::cvec_dump_set_suffix(n >= 16 ? n - 16 : 0);
+                    }
                 } else {
                     strata::kernels::cvec_measure_set_target(-1);   // decode graphs must never bake a target
                     strata::kernels::cvec_set_enabled(want_cvec ? 1 : 0);
@@ -26091,7 +26136,7 @@ int main(int argc, char** argv) {
             // read batched and its header still goes through the windows.  Picture rows need the batched path.
             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
             static const bool no_short = std::getenv("STRATA_CKPT_REREAD") != nullptr;
-            int64_t req_short_read = cvec_auto ? 0 : o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=); auto forces 0: it measures row n - 2 and the verify windows never measure, so the whole prompt must go batched
+            int64_t req_short_read = cvec_measure_mode ? 0 : o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=); auto/dump force 0: they measure row n - 2 and the verify windows never measure, so the whole prompt must go batched
             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
                 short_read_off_once = false;
                 req_short_read = 0;
@@ -28310,6 +28355,23 @@ int main(int argc, char** argv) {
             const double read_pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
+            // ---- the activation tap (extraction): read the pools, gate, write the .f32 files and print the
+            // CVECDUMP line (all of it in cvec.cu, next to the tap's state).  The flag drops to stock here so the
+            // decode never bakes a store.
+            if (cvec_dump) {
+                strata::kernels::cvec_dump_emit(std::getenv("STRATA_CVEC_DUMP"), req_cvec_dump_tag, n, resume, cvec_win_used);
+                strata::kernels::cvec_dump_enable(false);
+                strata::kernels::cvec_set_enabled(0);   // the tap is done; the decode runs stock (its token is not the point)
+                tap_guard.armed = false;
+            } else if (req_cvec_dump) {
+                // a tap request that the engine turned off (no STRATA_CVEC_DUMP, or --batch>1): say so, so a
+                // collection driver cannot mistake a silent no-op for a captured row. One emitter owns both
+                // CVECDUMP shapes and the tag sanitizer (cvec.cu); and with a vector loaded this reply was
+                // STEERED (the tap is off, the projection is on) - the reason says so
+                const bool steered = strata::kernels::cvec().loaded() && want_cvec;
+                strata::kernels::cvec_dump_emit_inactive(req_cvec_dump_tag,
+                                                         steered ? "tap-inactive-steered" : "tap-inactive");
+            }
             // ---- the cvec=2 (auto) gate: the dots the prefill measured on token n - 2 (the last one the batched
             // prefill read; n - 1 is the first window's alone, and a prompt part read through the verify windows
             // never measures).  At or below the threshold -> the whole decode runs steered (the flag flips before the
@@ -31430,6 +31492,7 @@ int main(int argc, char** argv) {
             };
             if (!clone_admission) publish_done();
             if (cvec_auto) strata::kernels::cvec_set_enabled(0);   // the verdict lived only for this request
+            if (cvec_dump) { strata::kernels::cvec_dump_enable(false); strata::kernels::cvec_set_enabled(0); tap_guard.armed = false; }   // a request cancelled before the seam must not leave the tap or flag 2 armed
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

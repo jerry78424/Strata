@@ -5,6 +5,7 @@
 // the kernel walks the chunk's tokens in order inside one launch.
 #pragma once
 
+#include "strata/kernels/cvec_tap.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -117,7 +118,8 @@ bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* D
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false,
-                           float* measure = nullptr, int64_t measure_t = -1, int64_t t_base = 0, int mlayer = -1);
+                           float* measure = nullptr, const strata::kernels::CvecTap* tap = nullptr,
+                           int64_t measure_t = -1, int64_t t_base = 0, int mlayer = -1);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr);
 /// The BF16-weight GEMMs' activation image (gr_* kernels, to_bf16) in FP16 instead of BF16, on the current device.

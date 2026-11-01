@@ -199,6 +199,16 @@ namespace strata::kernels { float * cvec_measure_ptr() { strata::metal_engine::m
 namespace strata::kernels { bool cvec_measure_read(std::vector<float> & p0) { strata::metal_engine::missing("strata::kernels::cvec_measure_read"); return {}; } }
 namespace strata::kernels { void cvec_measure_reset() { strata::metal_engine::missing("strata::kernels::cvec_measure_reset"); } }
 namespace strata::kernels { void cvec_measure_set_target(int64_t p0) { strata::metal_engine::missing("strata::kernels::cvec_measure_set_target"); } }
+namespace strata::kernels { void cvec_dump_reset() { strata::metal_engine::missing("strata::kernels::cvec_dump_reset"); } }
+namespace strata::kernels { void cvec_dump_enable(bool p0) { strata::metal_engine::missing("strata::kernels::cvec_dump_enable"); } }
+namespace strata::kernels { int cvec_dump_coverage() { strata::metal_engine::missing("strata::kernels::cvec_dump_coverage"); return {}; } }
+namespace strata::kernels { const strata::kernels::CvecTap * cvec_dump_tap() { strata::metal_engine::missing("strata::kernels::cvec_dump_tap"); return {}; } }
+namespace strata::kernels { void cvec_dump_set_suffix(int64_t p0) { strata::metal_engine::missing("strata::kernels::cvec_dump_set_suffix"); } }
+namespace strata::kernels { bool cvec_dump_read_suf(std::vector<float> & p0) { strata::metal_engine::missing("strata::kernels::cvec_dump_read_suf"); return {}; } }
+namespace strata::kernels { void cvec_dump_rowstats(int & p0, int & p1) { strata::metal_engine::missing("strata::kernels::cvec_dump_rowstats"); } }
+namespace strata::kernels { bool cvec_dump_read(std::vector<float> & p0, std::vector<float> & p1) { strata::metal_engine::missing("strata::kernels::cvec_dump_read"); return {}; } }
+namespace strata::kernels { void cvec_dump_emit(const char * p0, const std::string & p1, long long p2, long long p3, bool p4) { strata::metal_engine::missing("strata::kernels::cvec_dump_emit"); } }
+namespace strata::kernels { void cvec_dump_emit_inactive(const std::string & p0, const char * p1) { strata::metal_engine::missing("strata::kernels::cvec_dump_emit_inactive"); } }
 namespace strata::kernels { bool cvec_replicate(std::string & p0) { strata::metal_engine::missing("strata::kernels::cvec_replicate"); return {}; } }
 namespace strata::kernels { void cvec_set_enabled(int p0) { strata::metal_engine::missing("strata::kernels::cvec_set_enabled"); } }
 namespace strata::kernels { bool cvec_tables(const float ** p0, const float ** p1, const int ** p2) { strata::metal_engine::missing("strata::kernels::cvec_tables"); return {}; } }

@@ -261,6 +261,18 @@ bool cvec_enabled() { return g_cvec.loaded() && g_flag_host == 1; }
 void cvec_measure_reset() {}
 void cvec_measure_set_target(int64_t) {}
 bool cvec_measure_read(std::vector<float>&) { return false; }
+// the activation tap is CUDA-only: the SYCL generate.cpp has no cvec_dump request path at all, so these stubs
+// only keep the link green; coverage keeps the CUDA not-loaded sentinel (-1)
+void cvec_dump_reset() {}
+void cvec_dump_enable(bool) {}
+int cvec_dump_coverage() { return -1; }
+const CvecTap* cvec_dump_tap() { return nullptr; }
+void cvec_dump_set_suffix(int64_t) {}
+bool cvec_dump_read_suf(std::vector<float>&) { return false; }
+void cvec_dump_rowstats(int& min_out, int& max_out) { min_out = 0; max_out = 0; }
+bool cvec_dump_read(std::vector<float>&, std::vector<float>&) { return false; }
+void cvec_dump_emit(const char*, const std::string&, long long, long long, bool) {}
+void cvec_dump_emit_inactive(const std::string&, const char*) {}
 
 bool cvec_tables(const float** dir, const float** s, const int** on) {
     if (!g_cvec.loaded()) return false;

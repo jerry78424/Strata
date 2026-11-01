@@ -2613,7 +2613,7 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool /*f16img*/,
-                           float* /*measure*/, int64_t /*measure_t*/, int64_t /*t_base*/, int /*mlayer*/) {
+                            float* /*measure*/, const strata::kernels::CvecTap* /*tap*/, int64_t /*measure_t*/, int64_t /*t_base*/, int /*mlayer*/) {
     // the measure pass is CUDA-only; the kernel steers on flag == 1 alone, so a measure flag reads as stock
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{

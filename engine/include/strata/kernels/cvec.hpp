@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "strata/kernels/cvec_tap.hpp"
+
 namespace strata::kernels {
 
 struct Cvec {
@@ -65,6 +67,53 @@ bool cvec_measure_read(std::vector<float>& out);
 /// The CURRENT device's dot buffer under flag 2, else nullptr: the fused prefill twin must store through this,
 /// not the Cvec field, so a layer split writes into the device running the kernel.
 float* cvec_measure_ptr();
+
+/// The activation tap (extraction), two regimes at once.  (a) `dump`: the matched row (t_base+t == measure_t, the
+/// gate's n-2 readout) FULL post-write residual h per (layer, stream, dim) - every layer, regardless of the loaded
+/// vector's s (the tap is a measurement, not a steering side effect).  (b) `dsum`/`dcnt`: the running SUM of the
+/// post-write h over every row the BATCHED prefill reads (rows 0..n-2 - the final prompt token's row belongs to
+/// the verify windows: the tap stores only under flag 2 while armed, so window kernels that run inside an armed
+/// request DO add to the pools - which is why the emit gate rejects any request whose prompt touched the windows
+/// (cvec_win_used, generate.cpp); the per-pool row count is the honest record of what was summed) per
+/// (layer, stream, dim) plus the
+/// per-(layer, stream) row count - the mean-over-positions recipe (the llama.cpp cvector-generator 'mean'
+/// method); `read` divides and returns both.
+/// Off unless `cvec_dump_enable(true)`; arming never mutates the loaded range or the device s table - the
+/// launch opening lives in the host gates (`covers(l) || cvec_dump_tap()`, prefill.cpp), so there is no armed
+/// state a failed copy could strand.  A graph captured while armed bakes the stores, so arming stays outside
+/// every capture by flow (request thread, between requests, batch>1 refused, decode graphs captured after the
+/// seam disabled the tap, STRATA_PIPELINE_SWITCH refused - its window graphs capture while armed) and the
+/// win-used gate rejects prompts that reached windows.  `reset` zeroes the buffers (call at the request's start with `set_enabled(2)`), `read` pulls the CURRENT device's buffers
+/// (an all-zero mean means the rows were never reached), the ptrs are the fused twin's store targets, and
+/// `coverage` counts the layers whose row-count is non-zero on this device (a layer split reads back zero - the
+/// CVECDUMP line reports it so unmeasured cannot masquerade as measured-zero).
+void cvec_dump_reset();
+void cvec_dump_enable(bool on);
+int cvec_dump_coverage();
+/// The current device's tap store targets as one launch bundle (null unless armed under flag 2 - a graph
+/// captured outside flag 2 bakes no store); the prefill launcher passes it straight to the kernel, which
+/// stores on the kernel's device (a layer split).
+const CvecTap* cvec_dump_tap();
+bool cvec_dump_read(std::vector<float>& mean_out, std::vector<float>& n2_out);
+
+/// (c) `dsuf`/`dsuf_cnt`: the same running sum but gated to rows `t_base + t >= cvec_dump_set_suffix()`'s t0 - the
+/// suffix window (the decision tail; with the usual t0 = n-16 that is the 15 rows [n-16, n-2], since row n-1 -
+/// the one the first content token is predicted from - belongs to the verify windows and is never tapped), so the
+/// template/BOS rows do not dilute the mean.  `reset` disables the window (t0 = -1); the request arms it to n-K.
+void cvec_dump_set_suffix(int64_t t0);
+bool cvec_dump_read_suf(std::vector<float>& suf_out);
+/// Row-count integrity of the mean pool: min/max over ALL (layer, stream) counters on the current device. A resume
+/// (prefix reused) shrinks the fresh rows; an unequal max/min or a zero min says the dump is NOT the full prompt mean.
+void cvec_dump_rowstats(int& min_out, int& max_out);
+
+/// The whole CVECDUMP capture: read the three pools, gate them (reached / non-zero / not resumed), sanitize the
+/// tag, write <dir>/<tag>.f32 + @n2.f32 + @s16.f32 and print the CVECDUMP line the collection driver parses.
+/// `dir` is the caller's STRATA_CVEC_DUMP (may be null: report ok=0, no files); `tag_in` empty -> dump-<n>.
+void cvec_dump_emit(const char* dir, const std::string& tag_in, long long n, long long resume, bool win_used);
+/// The short CVECDUMP line for a dump request the engine turned off (no STRATA_CVEC_DUMP, or --batch>1):
+/// printed by the same emitter as the full line, so both shapes share one tag sanitizer. reason is caller text
+/// (e.g. "tap-inactive", "tap-inactive-steered").
+void cvec_dump_emit_inactive(const std::string& tag, const char* reason);
 
 /// The CURRENT device's tables (dir n_layers x n_embd, s n_layers, the request flag), for a caller that applies the
 /// vector inside its own kernel (the prompt path's STRATA_CVEC_FUSE).  False without a vector on this device.

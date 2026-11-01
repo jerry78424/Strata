@@ -9383,7 +9383,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                 const int64_t nl = half == 0 ? l : l + 1;
 #endif
-                const bool steered = half == 1 && strata::kernels::cvec().covers(l);
+                // the tap opens its own layers: an armed tap (flag 2) launches cvec_apply on EVERY layer, the
+                // loaded vector's covers() on its own - no device-side widening, so no armed state can strand
+                const bool steered = half == 1 && (strata::kernels::cvec().covers(l) || strata::kernels::cvec_dump_tap() != nullptr);
 #ifdef STRATA_WITH_LOOP
                 const bool loop_mat = half == 1 && loop_on && stp.materialize_after;
 #endif
@@ -9433,7 +9435,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
                     // of R and report whether R, the row scales and the BF16 image are bit-identical
                     static int checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
-                    if (checks > 0) {
+                    if (checks > 0 && strata::kernels::cvec_dump_tap() == nullptr) {
+                        // the reference pass runs cvec_apply too, and an armed tap would double-count dsum/dcnt
+                        // from the copy; the check is a dev tool, so simply skip it while the tap is armed
                         --checks;
                         float *Rc = nullptr, *rc = nullptr;
                         uint16_t* xc = nullptr;
@@ -9446,8 +9450,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
                                               strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs,
                                               m.xn16, T, m.cs, m.xn16_lo, ldx, xf16,
-                                               strata::kernels::cvec_measure_ptr(), strata::kernels::cvec().measure_t,
-                                              p0, (int) l);
+                                                strata::kernels::cvec_measure_ptr(), strata::kernels::cvec_dump_tap(),
+                                                strata::kernels::cvec().measure_t,
+                                                p0, (int) l);
                         std::vector<float> a((size_t) T * D), b((size_t) T * D), ra((size_t) T * HC), rb((size_t) T * HC);
                         std::vector<uint16_t> xa((size_t) T * D), xb((size_t) T * D);
                         cudaMemcpyAsync(a.data(), m.R, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
@@ -9467,7 +9472,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
                                           strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16,
-                                          strata::kernels::cvec_measure_ptr(), strata::kernels::cvec().measure_t,
+                                          strata::kernels::cvec_measure_ptr(), strata::kernels::cvec_dump_tap(),
+                                          strata::kernels::cvec().measure_t,
                                           p0, (int) l);
                     normed = true;
                 } else if (wnn) {
@@ -11295,7 +11301,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
                     gr_write(m.R, acc, m.inj, HC, T, cs);
-                    if (strata::kernels::cvec().covers(l - 1))
+                    if (strata::kernels::cvec().covers(l - 1) || strata::kernels::cvec_dump_tap() != nullptr)
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs, p0);
 #if defined(STRATA_HAVE_DFLASH2)
                     if (tap_on && !tap_block_ && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams

@@ -1259,6 +1259,12 @@ class StrataEngine:
                                                           # the live log feed reads serve's stdout, not
                                                           # the engine's stderr log - echo the same numbers and verdict
                 continue
+            if line.startswith("CVECDUMP "):
+                # the prefill tap's stdout twin of its printf (generate.cpp): echo to serve's stdout so the
+                # live log feed and an ab arm can read ok/wrote/n without opening the .f32; never a token stream.
+                if self.proc is proc:
+                    print(f"strata serve: {line.rstrip()}", flush=True)
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
@@ -1757,6 +1763,17 @@ class StrataEngine:
         t = sampling.get("cvec_threshold")
         if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t):
             key += f" cvec_thresh={t!r}"
+        dump = sampling.get("cvec_dump")
+        if dump is True or (isinstance(dump, int) and not isinstance(dump, bool) and dump != 0):
+            key += " cvec_dump=1"
+            tag = sampling.get("cvec_dump_tag")
+            # the tag rides the control line to the engine verbatim, so only a tag that can neither end a
+            # line nor add a key survives: a newline here would put a whole command in front of the
+            # engine's stdin parser (QUIT/VRAM/BSTOP, generate.cpp). The dot is out too: the engine's
+            # sanitizer folds it to '_' (cvec.cu dump_tag_name), so a dotted tag could never be matched
+            # by name in the dump dir. Same discipline as img_keys' hex whitelist.
+            if isinstance(tag, str) and tag and all(c.isascii() and (c.isalnum() or c in "-_") for c in tag):
+                key += f" cvec_dump_tag={tag}"
         return key
 
     def _send(self, text: str):

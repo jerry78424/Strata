@@ -1167,8 +1167,8 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int64_t inj_ld,
     const float* __restrict__ v_l, const float* __restrict__ s_l, const int* __restrict__ on, int mode,
     const float* __restrict__ w, float eps, float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
-    uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img, float* __restrict__ measure, int64_t measure_t,
-    int64_t t_base, int mlayer) {
+    uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img, float* __restrict__ measure, const strata::kernels::CvecTap tap,
+    int64_t measure_t, int64_t t_base, int mlayer) {
     __shared__ float sh[32];
     __shared__ float part[8];
     const int64_t row = blockIdx.x;                 // t * 4 + c
@@ -1180,6 +1180,9 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     const int flag = *on;
     const bool steer = flag == 1 && s != 0.0f;
     const bool meas = flag == 2 && measure != nullptr && s != 0.0f && mode == 0 && t_base + t == measure_t;
+    const bool dumped = flag == 2 && tap.dump != nullptr && t_base + t == measure_t;   // a readout, not a steer: any mode
+    const bool daccum = flag == 2 && tap.dsum != nullptr;   // every prefill row, every layer: the mean-method tap
+    const bool dsufacc = flag == 2 && tap.dsuf != nullptr && tap.suf_t0 >= 0 && t_base + t >= tap.suf_t0;   // the suffix window
     float x[GRW_PER];
     float dot = 0.0f;
     int k = 0;
@@ -1203,6 +1206,29 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         __syncthreads();
         dot = part[0] * s;
         if (meas && threadIdx.x == 0) measure[mlayer * HC + c] = dot;   // the gate reads these; nothing is subtracted
+    }
+    if (dumped) {   // the extraction tap: the matched row's full post-write h; touches no output, so the bits are unchanged
+#pragma unroll
+        for (int k = 0; k < GRW_PER; ++k) {
+            const int64_t d = threadIdx.x + (int64_t) k * 256;
+            if (d < N) tap.dump[((int64_t) mlayer * HC + c) * N + d] = x[k];
+        }
+    }
+    if (daccum) {   // the mean-method tap: running sum of the post-write h over every prefill row; touches no output
+#pragma unroll
+        for (int k = 0; k < GRW_PER; ++k) {
+            const int64_t d = threadIdx.x + (int64_t) k * 256;
+            if (d < N) atomicAdd(&tap.dsum[((int64_t) mlayer * HC + c) * N + d], x[k]);
+        }
+        if (threadIdx.x == 0) atomicAdd(&tap.dcnt[(int64_t) mlayer * HC + c], 1.0f);
+    }
+    if (dsufacc) {   // the suffix-window tap: same sum over only rows t_base+t >= suf_t0 (the decision region)
+#pragma unroll
+        for (int k = 0; k < GRW_PER; ++k) {
+            const int64_t d = threadIdx.x + (int64_t) k * 256;
+            if (d < N) atomicAdd(&tap.dsuf[((int64_t) mlayer * HC + c) * N + d], x[k]);
+        }
+        if (threadIdx.x == 0) atomicAdd(&tap.dsuf_cnt[(int64_t) mlayer * HC + c], 1.0f);
     }
     float ss = 0.0f;
     k = 0;
@@ -5603,10 +5629,12 @@ bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* D
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img,
-                           float* measure, int64_t measure_t, int64_t t_base, int mlayer) {
+                           float* measure, const strata::kernels::CvecTap* tap,
+                           int64_t measure_t, int64_t t_base, int mlayer) {
+    const strata::kernels::CvecTap t = tap ? *tap : strata::kernels::CvecTap{};   // host bundle -> by-value kernel param
     gr_write_cvec_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0,
-        measure, measure_t, t_base, mlayer);
+        measure, t, measure_t, t_base, mlayer);
     check("gr_write_cvec_norm_rs");
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
