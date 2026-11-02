@@ -389,6 +389,216 @@ int main() {
     ck(cudaDeviceSynchronize(), "add, flag 2");
     check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "flag 2 in add mode does nothing");
 
+    // ---- 6. the q36 seam's tap shape: hc = 1 (single residual stream), write = false (the residual is read as-is),
+    //         and the final prompt row left OUT so the mean is over rows 0..n-2 and dcnt == n-1 - exactly what
+    //         q36_engine.cu's post-MoE seam hands cvec_apply and what the CVECDUMP row-count gate expects.  The
+    //         hc = 4 cases above never exercise a single-stream upload, so this is the q36-specific pin.
+    std::printf("q36 tap (hc=1)\n");
+    {
+        constexpr int64_t QL = 6, QN = 128, Qn = 20;   // layers, hidden, prompt rows; the seam taps rows 0..Qn-2
+        const int64_t tap_rows = Qn - 1;               // the seam's clamp: the final row (Qn-1) is excluded
+        std::normal_distribution<float> qnd(0.0f, 1.0f);
+        std::vector<float> qdir((size_t) (QL * QN)), qs((size_t) QL, 1.0f);
+        for (auto& x : qdir) x = qnd(rng);
+        std::string qerr;
+        if (!k::cvec_upload(qdir, qs, /*project*/ 0, 1, (int) QL - 1, QN, /*hc*/ 1, qerr)) {
+            std::fprintf(stderr, "%s\n", qerr.c_str()); return 2;
+        }
+        check(k::cvec().hc == 1, "the q36 tap uploads at hc = 1 (single residual stream)");
+        std::vector<float> QR((size_t) (Qn * QN));
+        for (auto& x : QR) x = qnd(rng) * 2.0f;
+        float* dQR = dalloc<float>(QR.size()); up(dQR, QR);
+        k::cvec_measure_reset();
+        k::cvec_dump_reset();
+        k::cvec_measure_set_target(Qn - 2);   // the gate row (n-2) the @n2 file records
+        k::cvec_set_enabled(2);
+        k::cvec_dump_enable(true);
+        check(k::cvec_dump_tap() != nullptr, "armed under flag 2 at hc = 1 opens the store bundle");
+        for (int64_t l = 0; l < QL; ++l)
+            k::cvec_apply(dQR, l, (int) tap_rows, QN, nullptr, 0, nullptr, 0, false, nullptr, 0);
+        ck(cudaDeviceSynchronize(), "q36 tap");
+        int mn = -1, mx = -1;
+        k::cvec_dump_rowstats(mn, mx);
+        check(mn == (int) tap_rows && mx == (int) tap_rows, "rowstats: every layer counted the tapped rows (dcnt == n-1)");
+        check(k::cvec_dump_coverage() == (int) QL, "coverage: every main layer stored under the hc = 1 tap");
+        std::vector<float> mean, n2;
+        check(k::cvec_dump_read(mean, n2) && n2.size() == (size_t) QL * QN && mean.size() == (size_t) QL * QN,
+              "cvec_dump_read returns n_layers * 1 * n_embd at hc = 1");
+        double wn = 0.0, wm = 0.0;
+        for (int64_t l = 0; l < QL; ++l)
+            for (int64_t j = 0; j < QN; ++j) {
+                const size_t i = (size_t) (l * QN + j);
+                wn = std::fmax(wn, std::fabs(n2[i] - QR[(size_t) ((Qn - 2) * QN + j)]));
+                double acc = 0.0;
+                for (int64_t t = 0; t < tap_rows; ++t) acc += (double) QR[(size_t) (t * QN + j)];
+                wm = std::fmax(wm, std::fabs(mean[i] - (float) (acc / (double) tap_rows)));
+            }
+        std::printf("    q36 tap: max |n2 - R[n-2]| %.3g, max |mean - host| %.3g\n", wn, wm);
+        check(wn == 0.0, "the @n2 row is R[n-2] bit for bit (single stream)");
+        check(wm < 1e-4, "the mean pool is the host average over rows 0..n-2 (final row excluded)");
+        // the suffix window [n-16, n-2] (the decision tail the collect @s16 file consumes)
+        k::cvec_dump_reset();
+        k::cvec_dump_set_suffix(Qn - 16);
+        for (int64_t l = 0; l < QL; ++l)
+            k::cvec_apply(dQR, l, (int) tap_rows, QN, nullptr, 0, nullptr, 0, false, nullptr, 0);
+        ck(cudaDeviceSynchronize(), "q36 tap suf");
+        std::vector<float> suf;
+        check(k::cvec_dump_read_suf(suf) && suf.size() == (size_t) QL * QN, "the suffix pool reads back at full size (hc = 1)");
+        double ws = 0.0;
+        for (int64_t l = 0; l < QL; ++l)
+            for (int64_t j = 0; j < QN; ++j) {
+                const size_t i = (size_t) (l * QN + j);
+                double acc = 0.0;
+                for (int64_t t = Qn - 16; t < Qn - 1; ++t) acc += (double) QR[(size_t) (t * QN + j)];
+                ws = std::fmax(ws, std::fabs(suf[i] - (float) (acc / (double) ((Qn - 1) - (Qn - 16)))));
+            }
+        check(ws < 1e-4, "the suffix pool is the host average over [n-16, n-2] only");
+        // fail-before: a layer the seam never reaches must read back 0 and make coverage SHORT, not a full-size zero
+        k::cvec_dump_reset();
+        k::cvec_measure_set_target(Qn - 2);
+        const int64_t qsentinel = QL / 2;
+        for (int64_t l = 0; l < QL; ++l)
+            if (l != qsentinel) k::cvec_apply(dQR, l, (int) tap_rows, QN, nullptr, 0, nullptr, 0, false, nullptr, 0);
+        ck(cudaDeviceSynchronize(), "q36 fail-before");
+        check(k::cvec_dump_coverage() == (int) QL - 1, "fail-before: an unlaunched layer makes coverage short, not full-size-zero");
+        std::vector<float> fmean, fn2;
+        k::cvec_dump_read(fmean, fn2);
+        bool sent_zero = true;
+        for (int64_t j = 0; j < QN; ++j) { const size_t i = (size_t) (qsentinel * QN + j); if (fn2[i] != 0.0f || fmean[i] != 0.0f) sent_zero = false; }
+        check(sent_zero, "fail-before: the unlaunched layer reads back 0 in both pools");
+        cudaFree(dQR);
+        k::cvec_dump_enable(false);
+        check(k::cvec_dump_tap() == nullptr, "disabling the tap closes the store bundle (hc = 1)");
+        k::cvec_measure_set_target(-1);
+        k::cvec_set_enabled(1);
+    }
+
+    // ---- 7. the q36 seam's STEERING shape: the same hc = 1 single-stream upload, but flag 1 + write = false is what
+    //         q36_engine.cu's seam launches on the graph-captured decode (T = 1) and the eager prefill to APPLY a
+    //         loaded vector.  The hc = 4 project case above never pins a single-stream apply and the tap case is flag 2
+    //         only; this is the q36 steering pin, with the two fail-befores the seam's flag / covers gate rests on.
+    std::printf("q36 steering (hc=1)\n");
+    {
+        constexpr int64_t SL = 6, SN = 128, Sn = 4;   // layers, hidden, rows (a T = 1 decode and a short prefill both hit this)
+        std::normal_distribution<float> snd(0.0f, 1.0f);
+        std::vector<float> sdir((size_t) (SL * SN), 0.0f), ss((size_t) SL, 0.0f);
+        std::vector<float> v((size_t) SN);
+        double nrm = 0.0;
+        for (auto& x : v) { x = snd(rng); nrm += (double) x * x; }
+        nrm = std::sqrt(nrm);
+        const int64_t scover = 3, soff = 0;           // first = 1, last = SL - 1 -> layer 0 and layer >= SL are out
+        for (int64_t j = 0; j < SN; ++j) sdir[(size_t) (scover * SN + j)] = (float) (v[(size_t) j] / nrm);
+        ss[(size_t) scover] = 1.0f;                   // s = 1 removes the component along v
+        std::string serr;
+        if (!k::cvec_upload(sdir, ss, /*project*/ 0, 1, (int) SL - 1, SN, /*hc*/ 1, serr)) { std::fprintf(stderr, "%s\n", serr.c_str()); return 2; }
+        check(k::cvec().covers(scover) && !k::cvec().covers(soff) && !k::cvec().covers(SL), "q36 steering: covers() gates the loaded range only");
+        std::vector<float> SR((size_t) (Sn * SN));
+        for (auto& x : SR) x = snd(rng) * 3.0f;
+        float* dSR = dalloc<float>(SR.size());
+        up(dSR, SR);
+        k::cvec_set_enabled(1);
+        k::cvec_apply(dSR, scover, (int) Sn, SN, nullptr, 0, nullptr, 0, false, nullptr, 0);
+        ck(cudaDeviceSynchronize(), "q36 steer");
+        {
+            const auto got = down(dSR, SR.size());
+            double worst_after = 0.0, worst_change = 0.0;
+            for (int64_t t = 0; t < Sn; ++t) {
+                const float* h = SR.data() + t * SN;
+                double after = 0.0;
+                for (int64_t j = 0; j < SN; ++j) {
+                    worst_change = std::fmax(worst_change, std::fabs((double) got[(size_t) (t * SN + j)] - h[j]));
+                    after += (double) got[(size_t) (t * SN + j)] * v[(size_t) j];
+                }
+                worst_after = std::fmax(worst_after, std::fabs(after));   // s = 1 -> h'.v == 0
+            }
+            std::printf("    q36 steering: max |h'.v| %.3g, max row change %.3g\n", worst_after, worst_change);
+            check(worst_after < 1e-3, "q36 steering: flag 1 projects the direction out (h'.v = 0)");
+            check(worst_change > 1e-3, "q36 steering: the steered row actually CHANGED (the apply is not a no-op)");
+        }
+        // fail-before: flag 0 must leave the row BIT-IDENTICAL (an apply that ignored the flag would fail this)
+        up(dSR, SR);
+        k::cvec_set_enabled(0);
+        k::cvec_apply(dSR, scover, (int) Sn, SN, nullptr, 0, nullptr, 0, false, nullptr, 0);
+        ck(cudaDeviceSynchronize(), "q36 steer off");
+        check(std::memcmp(down(dSR, SR.size()).data(), SR.data(), SR.size() * 4) == 0, "fail-before: flag 0 leaves the steered row bit-identical");
+        // fail-before: an UNCOVERED layer must be untouched under flag 1 (a gate on the flag alone, ignoring covers(), fails)
+        up(dSR, SR);
+        k::cvec_set_enabled(1);
+        k::cvec_apply(dSR, soff, (int) Sn, SN, nullptr, 0, nullptr, 0, false, nullptr, 0);
+        ck(cudaDeviceSynchronize(), "q36 steer uncovered");
+        check(std::memcmp(down(dSR, SR.size()).data(), SR.data(), SR.size() * 4) == 0, "fail-before: an uncovered layer is untouched under flag 1");
+        cudaFree(dSR);
+    }
+
+    // ---- 8. graph-replay: a cvec_apply launch BAKED into a CUDA graph reads the flag at REPLAY, not at capture - the
+    //         property q36_engine.cu's seam leans on (it gates the launch on covers(l), never on the flag, so the
+    //         captured decode graph carries the launch and toggles steering per request without recapture).  The direct
+    //         parity above never captured a graph, so this is the capture-baked-state class it structurally cannot see.
+    std::printf("q36 steering graph-replay (hc=1)\n");
+    {
+        constexpr int64_t GL = 6, GN = 128, Gn = 4;
+        std::normal_distribution<float> gnd(0.0f, 1.0f);
+        std::vector<float> gdir((size_t) (GL * GN), 0.0f), gs((size_t) GL, 0.0f);
+        std::vector<float> v((size_t) GN);
+        double nrm = 0.0;
+        for (auto& x : v) { x = gnd(rng); nrm += (double) x * x; }
+        nrm = std::sqrt(nrm);
+        const int64_t gcover = 2;
+        for (int64_t j = 0; j < GN; ++j) gdir[(size_t) (gcover * GN + j)] = (float) (v[(size_t) j] / nrm);
+        gs[(size_t) gcover] = 1.0f;
+        std::string gerr;
+        if (!k::cvec_upload(gdir, gs, /*project*/ 0, 1, (int) GL - 1, GN, /*hc*/ 1, gerr)) { std::fprintf(stderr, "%s\n", gerr.c_str()); return 2; }
+        std::vector<float> GR((size_t) (Gn * GN));
+        for (auto& x : GR) x = gnd(rng) * 3.0f;
+        float* dGR = dalloc<float>(GR.size());
+        cudaStream_t cs = nullptr;
+        ck(cudaStreamCreate(&cs), "graph stream");
+        // capture the launch under flag 0: the host gate is covers() only, so the launch is baked regardless of the flag
+        k::cvec_set_enabled(0);
+        ck(cudaDeviceSynchronize(), "flag 0 before capture");
+        up(dGR, GR);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "begin capture");
+        k::cvec_apply(dGR, gcover, (int) Gn, GN, nullptr, 0, nullptr, 0, false, cs, 0);
+        ck(cudaStreamEndCapture(cs, &graph), "end capture");
+        ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        ck(cudaGraphDestroy(graph), "destroy graph");
+        // replay the SAME graph under flag 1: the baked launch must steer now (the flag is read at replay)
+        up(dGR, GR);
+        k::cvec_set_enabled(1);
+        ck(cudaDeviceSynchronize(), "flag 1 before replay");
+        ck(cudaGraphLaunch(exec, cs), "replay under flag 1");
+        ck(cudaStreamSynchronize(cs), "replay sync 1");
+        {
+            const auto got = down(dGR, GR.size());
+            double worst_change = 0.0, worst_after = 0.0;
+            for (int64_t t = 0; t < Gn; ++t) {
+                const float* h = GR.data() + t * GN;
+                double after = 0.0;
+                for (int64_t j = 0; j < GN; ++j) {
+                    worst_change = std::fmax(worst_change, std::fabs((double) got[(size_t) (t * GN + j)] - h[j]));
+                    after += (double) got[(size_t) (t * GN + j)] * v[(size_t) j];
+                }
+                worst_after = std::fmax(worst_after, std::fabs(after));
+            }
+            std::printf("    q36 graph-replay: max row change %.3g, max |h'.v| %.3g\n", worst_change, worst_after);
+            check(worst_change > 1e-3, "graph-replay: the baked launch steers when the flag flips to 1 at replay");
+            check(worst_after < 1e-3, "graph-replay: the replayed steer projects the direction out (h'.v = 0)");
+        }
+        // fail-before: the SAME baked graph under flag 0 must leave R bit-identical - the flag, not the baked launch,
+        // decides; a flag read at capture time would have steered here too
+        up(dGR, GR);
+        k::cvec_set_enabled(0);
+        ck(cudaDeviceSynchronize(), "flag 0 before replay");
+        ck(cudaGraphLaunch(exec, cs), "replay under flag 0");
+        ck(cudaStreamSynchronize(cs), "replay sync 0");
+        check(std::memcmp(down(dGR, GR.size()).data(), GR.data(), GR.size() * 4) == 0, "fail-before: the same graph under flag 0 leaves R bit-identical");
+        cudaGraphExecDestroy(exec);
+        cudaStreamDestroy(cs);
+        cudaFree(dGR);
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

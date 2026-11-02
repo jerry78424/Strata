@@ -19,6 +19,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -1679,6 +1680,7 @@ struct Engine {
     float *mq_gu = nullptr, *mq_h = nullptr;
     __half* x16 = nullptr;
     bool use_graph = true;
+    int64_t tap_excl_row = -1;   // the CVECDUMP tap: the absolute row left OUT of the mean (the final prompt row); -1 = tap not armed
     int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
@@ -3019,6 +3021,41 @@ struct Engine {
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
+        // The CVECDUMP activation tap (extraction) and the control-vector steering both ride cvec.cu's kernel here, at
+        // the post-MoE write-back, through cvec_apply with write=false (q36 folds its own residual; the kernel
+        // branches on the device flag: flag 2 stores the tap pools, flag 1 subtracts the projection).  The TAP is
+        // refused for a graph-captured pass (no store bakes into a decode graph), a verify window, the MTP block
+        // (li == the layer count) and a single row, and leaves out the final prompt row (tap_excl_row) so the mean is
+        // over rows 0..n-2 - the same object the Flash-Next tap writes and what the CVECDUMP row-count gate
+        // (dcnt == n-1) expects.  The STEERING launches on every layer the loaded vector covers, INCLUDING the
+        // graph-captured decode (T = 1) and a verify window, so a captured decode graph carries the launch and the
+        // kernel turns steering on/off at replay by the flag - the launch gate is covers(l), not the flag, exactly as
+        // the Flash-Next host gates it (prefill.cpp / layer.cpp / verify.cpp).  The two arms are mutually exclusive by
+        // the armed tap (cvec_dump_tap()): the tap is armed for the eager prefill of a dump request, and without the
+        // gate a covers layer would launch cvec_apply twice that pass (once clamped by the tap, once at T) and
+        // double-count its dcnt.  With no vector loaded covers() is empty and neither arm launches, so the always-on
+        // path never reaches a launch and stays bit-identical.
+        const strata::kernels::CvecTap* tap = strata::kernels::cvec_dump_tap();
+        const bool tap_here = tap != nullptr && T > 1 && !graph_mode && !verify && !rows_mode && li < m->layers.size();
+        const bool steer_here = tap == nullptr && li < m->layers.size() && strata::kernels::cvec().covers((int64_t) li);
+        if (tap_here || steer_here) {
+            const int64_t rows = tap_here ? std::clamp<int64_t>(tap_excl_row - p0, 0, (int64_t) T) : (int64_t) T;
+            if (rows > 0) {
+                strata::kernels::cvec_apply(x, (int64_t) li, (int) rows, (int64_t) N, nullptr, 0, nullptr, 0, false, st, p0);
+                // moe_end fused hout = rms(x) * wn BEFORE this write, so the next layer's mixer input (h = the previous
+                // layer's hout, line 2117) and the final hmain (the logits) would never see the steer.  The reference
+                // norms AFTER the cvec write (prefill.cpp's gr_write_cvec_norm_rs), so a steered layer re-norms here
+                // from the steered residual, refreshing the pre-quantized MoE image too when moe_end took the mkq path
+                // (xq_ready).  It is flag-independent like the launch above (so it bakes into the decode graph with no
+                // capture-time state and the flag decides at replay), and only the steering arm runs it - the tap arm
+                // must leave generation bit-untouched.  Under flag 0 the write is a no-op so this re-norm of the
+                // unchanged x reproduces moe_end's hout, leaving a loaded-but-stock request's output unchanged.
+                if (steer_here && wn) {
+                    k_rms<<<T, kThreads, 0, st>>>(x, wn, hout, N, m->eps);
+                    if (xq_ready) K::native_quantize_q8_1(hout, xq, N * T, 1, st);
+                }
+            }
+        }
     }
 
     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
@@ -5025,6 +5062,9 @@ struct Serve {
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<uint64_t> img_keys;
+        bool req_cvec_dump = false;        // GENI cvec_dump=1: request the activation tap (extraction)
+        std::string req_cvec_dump_tag;     // GENI cvec_dump_tag=...: the dump file/line tag
+        int req_cvec = 1;                  // GENI cvec=0|1: steer with the loaded vector; absent means steer (generate.cpp:13965)
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -5043,6 +5083,9 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "cvec") req_cvec = std::atoi(v);
+            else if (key == "cvec_dump") req_cvec_dump = (std::atoi(v) != 0);
+            else if (key == "cvec_dump_tag") req_cvec_dump_tag = v;
             else if (key == "img_keys") {
                 const char* q = v;
                 img_keys.clear();
@@ -5133,6 +5176,36 @@ struct Serve {
         const Engine::TierSnap tstart = E.tier_snap();   // S7: the tier's counters for this request alone
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
+        // The CVECDUMP tap: a fresh prompt only (reuse == 0, so the absolute rows are the prompt rows 0..n-1), a
+        // control vector loaded (the tap pools live with it), the request asked for it and STRATA_CVEC_DUMP set (the
+        // emitter's directory).  Armed on the request thread around the eager prefill only; the seam refuses graph /
+        // verify / MTP / a single row, and the guard below never lets an armed tap survive a throw.  The tap is
+        // disarmed right after the prefill, before decode, so decode (eager or graph) can never reach a store.
+        const char* dump_dir = req_cvec_dump ? std::getenv("STRATA_CVEC_DUMP") : nullptr;
+        const bool tap_on = req_cvec_dump && reuse == 0 && fresh >= 2 && E.n_sess <= 1 && strata::kernels::cvec().loaded() &&
+                            dump_dir != nullptr && *dump_dir != '\0';
+        struct TapGuard {
+            bool armed = false;
+            ~TapGuard() { if (armed) { strata::kernels::cvec_dump_enable(false); strata::kernels::cvec_set_enabled(0); } }
+        } tap_guard;
+        if (tap_on) {
+            E.tap_excl_row = E.pos + fresh - 1;   // the final prompt row, left out of the mean (rows 0..n-2 tapped)
+            strata::kernels::cvec_measure_reset();
+            strata::kernels::cvec_measure_set_target(E.pos + fresh - 2);
+            strata::kernels::cvec_dump_reset();
+            strata::kernels::cvec_set_enabled(2);
+            tap_guard.armed = true;               // from here a throw must still disarm
+            strata::kernels::cvec_dump_enable(true);
+            strata::kernels::cvec_dump_set_suffix(fresh >= 16 ? E.pos + fresh - 16 : E.pos);
+        } else {
+            // Steering or stock: a loaded vector steers unless the request says otherwise (generate.cpp:13965 defaults
+            // the flag to 1); the eager prefill and the baked decode graph both read the flag at run time - the seam
+            // launches on covers(l), not on the flag, so the captured graph carries the launch and replay turns
+            // steering on/off here.  q36 has no auto-steer, so cvec=2 (a measure-then-steer mode) is treated as stock.
+            strata::kernels::cvec_set_enabled(req_cvec == 1 ? 1 : 0);
+            if (req_cvec_dump) strata::kernels::cvec_dump_emit_inactive(req_cvec_dump_tag,
+                strata::kernels::cvec().loaded() && req_cvec == 1 ? "tap-inactive-steered" : "tap-inactive");
+        }
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
@@ -5147,6 +5220,18 @@ struct Serve {
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        if (tap_on) {
+            // read the pools and write the dumps while the tap is still armed, then disarm before decode (the guard
+            // stays as the throw net); a cancelled or short read has no honest mean, so it says tap-inactive
+            const long long L = (long long) strata::kernels::cvec().steered.size();
+            if (!cancelled && got == fresh) strata::kernels::cvec_dump_emit(dump_dir, req_cvec_dump_tag, L, 0, false);
+            else strata::kernels::cvec_dump_emit_inactive(req_cvec_dump_tag, "tap-inactive");
+            strata::kernels::cvec_dump_enable(false);
+            strata::kernels::cvec_set_enabled(0);
+            strata::kernels::cvec_measure_set_target(-1);   // a decode graph must never bake a stale target (generate.cpp:14773)
+            tap_guard.armed = false;
+            E.tap_excl_row = -1;
+        }
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -5336,6 +5421,82 @@ int serve(Engine& E) {
 
 }  // namespace
 
+// q36_load_control_vectors: the qwen35moe twin of generate.cpp's `load_control_vectors` for this driver's own gguf
+// reader (generate.cpp's Flash-Next path is untouched).  It reads every file's `direction.<l>` times its scale
+// (summed; layer 0 has none), builds the project/add tables exactly as llama.cpp's loader places them, and uploads
+// them for hc = 1 (this family has a single residual stream, not Flash-Next's hc).  The tap (and any steering) read
+// these tables; a q36 forward that never touches them is bit-identical to the engine without a vector.
+static bool q36_load_control_vectors(const Model& m, const std::vector<std::pair<std::string, double>>& files,
+                                     int first_in, int last_in, int mode, int single_in, std::string& err) {
+    const int64_t L = m.g.n_layers, N = m.g.n_embd;
+    std::vector<float> data((size_t) (L * N), 0.0f);
+    std::vector<bool> have((size_t) L, false);
+    for (const auto& [path, scale] : files) {
+        try {
+            strata::GgufFile f(path);
+            const strata::MetaValue* arch = f.get("general.architecture");
+            if (arch == nullptr || arch->s != "controlvector") {
+                err = path + ": not a control vector GGUF (general.architecture is not 'controlvector')";
+                return false;
+            }
+            int found = 0;
+            for (const strata::TensorInfo& t : f.tensors()) {
+                if (t.name.rfind("direction.", 0) != 0) continue;
+                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
+                if (t.type != 0 || t.elements() != (uint64_t) N) {
+                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
+                    return false;
+                }
+                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += (float) scale * src[j];
+                have[(size_t) l] = true;
+                ++found;
+            }
+            if (found == 0) { err = path + ": no direction.<layer> tensors"; return false; }
+        } catch (const std::exception& e) { err = e.what(); return false; }
+    }
+    const int first = first_in <= 0 ? 1 : first_in;
+    const int last = (last_in <= 0 || last_in >= L) ? (int) L - 1 : last_in;
+    const int single = mode == 0 ? single_in : -1;
+    if (single >= 0 && (single >= L || !have[(size_t) single])) {
+        err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
+        return false;
+    }
+    std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
+    int steered = 0;
+    for (int64_t l = first; l <= last; ++l) {
+        const int64_t src = single >= 0 ? single : l;
+        if (!have[(size_t) src]) continue;
+        const float* d = data.data() + (size_t) (src * N);
+        if (mode == 0) {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[(size_t) l] = (float) nrm;
+            for (int64_t j = 0; j < N; ++j) dir[(size_t) (l * N + j)] = (float) (d[j] / nrm);
+        } else {
+            s[(size_t) l] = 1.0f;
+            for (int64_t j = 0; j < N; ++j) dir[(size_t) (l * N + j)] = d[j];
+        }
+        ++steered;
+    }
+    if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
+    if (!strata::kernels::cvec_upload(dir, s, mode, first, last, N, 1, err)) return false;   // hc = 1: the single residual stream
+    std::fprintf(stderr, "strata-q36: control vector mode = %s, dir = %s, layers %d..%d (%d steered), hc = 1\n",
+                 mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+    // the INFO fact serve/server.py parses into engine.info["cvec"] (server.py:1091, the same token the Flash-Next
+    // engine prints): without it a q36 collect aborts at the "tap cannot arm" gate (collect.ps1) even with the tap wired.
+    {
+        const std::string summary = std::string(mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" +
+                                    std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "");
+        std::printf("INFO cvec=%s\n", summary.c_str());
+        std::fflush(stdout);
+    }
+    return true;
+}
+
 int strata::qwen35::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, emb_file, dump_profile, expert_profile;
     int peer_device = -1, peer_slots = 0, peer_reserve = 600;
@@ -5345,6 +5506,8 @@ int strata::qwen35::run(int argc, char** argv) {
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
+    std::vector<std::pair<std::string, double>> cvec_files;   // --control-vector-scaled: FILE:SCALE pairs (the tap's arming vector)
+    int cvec_first = 0, cvec_last = 0, cvec_mode = 0, cvec_single = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -5402,6 +5565,41 @@ int strata::qwen35::run(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--control-vector-scaled") {
+            // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
+            const std::string v = next();
+            size_t p = 0;
+            while (p <= v.size()) {
+                const size_t q = v.find(',', p);
+                const std::string item = v.substr(p, q == std::string::npos ? std::string::npos : q - p);
+                if (!item.empty()) {
+                    const size_t colon = item.rfind(':');
+                    char* end = nullptr;
+                    const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
+                    if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                        std::fprintf(stderr, "strata-q36: --control-vector-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                        return 2;
+                    }
+                    cvec_files.push_back({item.substr(0, colon), (double) sc});
+                }
+                if (q == std::string::npos) break;
+                p = q + 1;
+            }
+        }
+        else if (a == "--control-vector-layer-range") { cvec_first = std::atoi(next().c_str()); cvec_last = std::atoi(next().c_str()); }
+        else if (a == "--cvec-mode") {
+            const std::string v = next();
+            if (v == "project") cvec_mode = 0;
+            else if (v == "add") cvec_mode = 1;
+            else { std::fprintf(stderr, "strata-q36: --cvec-mode: add or project, got '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--cvec-dir") {
+            const std::string v = next();
+            if (v == "per-layer") cvec_single = -1;
+            else if (v.rfind("single:", 0) == 0) cvec_single = std::atoi(v.c_str() + 7);
+            else { std::fprintf(stderr, "strata-q36: --cvec-dir: per-layer or single:L, got '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--short-read") { (void) next(); }   // the tap forces the prefill read; accepted so it is not reported as ignored
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -5462,6 +5660,16 @@ int strata::qwen35::run(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
+    }
+    if (!cvec_files.empty()) {
+        std::string cerr;
+        if (!q36_load_control_vectors(m, cvec_files, cvec_first, cvec_last, cvec_mode, cvec_single, cerr)) {
+            std::fprintf(stderr, "strata-q36: control vector: %s\n", cerr.c_str());
+            return 1;
+        }
+    } else {
+        std::printf("INFO cvec=0\n");   // no vector loaded: the same INFO fact the Flash-Next engine reports
+        std::fflush(stdout);
     }
     Engine E;
     E.kv_mode = kv_mode;
