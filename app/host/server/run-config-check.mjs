@@ -25,7 +25,7 @@ export const KNOWN_KEYS = new Set([
   'before_load_strict', 'before_load_timeout_s', 'cors_origins', 'trusted_origins', 'allowed_hosts', 'open_browser', 'prevent_sleep',
   'max_queue', 'queue_timeout', 'max_tokens', 'min_tokens', 'answer_room', 'threads', 'replicas', 'replica_cpus', 'replica_load_tokens',
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
-  'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
+  'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'phase_sampling', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
   'thinking', 'engine_ready_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
 ]);
@@ -40,6 +40,15 @@ const LING32_REASONING = ['none', 'off', 'low', 'medium', 'high', 'max'];
 const QWEN4_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // Qwen4-35B-A3B: four levels (off, low, high, xhigh); the other words are put on the nearest one   // Ling-3.2-Air has no levels: none / off is off, any other word thinks
 const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
 const WHOLE = new Set(['top_k', 'penalty_last_n', 'repeat_last_n', 'seed']);
+// the phase_sampling object's fields, as serve's phase parser validates them (_parse_sampling_fields + its
+// temperature > 0 rule), plus the upper bounds this checker adds (serve sets none - same precedent as SAMPLING above):
+// aliases accepted (serve folds them), penalties non-negative, per-phase greedy refused, alias+canonical pair refused.
+const PHASE_RULES = {
+  temperature: [0, 10, false, true], top_p: [0, 1, false, true], min_p: [0, 1, false, false], top_k: [1, 64, true, false],
+  presence_penalty: [0, 10, false, false], frequency_penalty: [0, 10, false, false], repetition_penalty: [0, 10, false, true],
+  repeat_penalty: [0, 10, false, true], penalty_last_n: [0, 1048576, true, false], repeat_last_n: [0, 1048576, true, false],
+  seed: [1, 4294967295, true, false],
+};
 
 function distance(a, b) {
   const row = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -113,6 +122,30 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
         if (!SAMPLING[name]) { add('warning', 'unknown-key', key, { key: `sampling.${name}`, near: '' }, `"sampling.${name}" is not a setting Strata reads, so it is ignored.`); continue; }
         const [lo, hi] = SAMPLING[name];
         if (typeof n !== 'number' || !Number.isFinite(n) || n < lo || n > hi || (WHOLE.has(name) && !Number.isInteger(n))) add('error', WHOLE.has(name) ? 'whole-range' : 'number-range', key, { key: `sampling.${name}`, min: lo, max: hi, value: show(n) }, `"sampling.${name}" must be ${WHOLE.has(name) ? 'a whole ' : 'a '}number from ${lo} to ${hi}, not ${show(n)}.`);
+      }
+    } else if (key === 'phase_sampling') {
+      // true = the card's own two sets; an object overrides them field by field (serve/server.py phase_sampling_from_cfg)
+      if (typeof value === 'boolean') { /* both forms of the opt-in are fine */ }
+      else if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'phase-sampling-type', key, {}, '"phase_sampling" must be true or an object such as { "thinking": { "temperature": 0.9 }, "answer": { "temperature": 0.5 } }.');
+      else {
+        const phases = Object.keys(value);
+        if (!phases.length || phases.some(p => p !== 'thinking' && p !== 'answer')) add('error', 'phase-sampling-type', key, {}, '"phase_sampling" must hold "thinking" and/or "answer", each an object of sampling fields.');
+        for (const ph of ['thinking', 'answer']) {
+          const b = value[ph];
+          if (b === undefined) continue;
+          if (!b || typeof b !== 'object' || Array.isArray(b)) { add('error', 'phase-sampling-type', key, {}, `"phase_sampling.${ph}" must be an object such as { "temperature": 0.9 }, not ${show(b)}.`); continue; }
+          for (const [name, n] of Object.entries(b)) {
+            if (n === null) continue;
+            const rule = PHASE_RULES[name];
+            if (!rule) { add('warning', 'unknown-key', key, { key: `phase_sampling.${ph}.${name}`, near: '' }, `"phase_sampling.${ph}.${name}" is not a setting Strata reads, so it is ignored.`); continue; }
+            const [lo, hi, whole, exclLo] = rule;
+            const bad = typeof n !== 'number' || !Number.isFinite(n) || n < lo || (exclLo && n === lo) || n > hi || (whole && !Number.isInteger(n));
+            if (bad) add('error', whole ? 'whole-range' : 'number-range', key, { key: `phase_sampling.${ph}.${name}`, min: lo, max: hi, value: show(n) }, `"phase_sampling.${ph}.${name}" must be ${whole ? 'a whole ' : ''}number ${exclLo ? 'above ' + lo + ' to ' + hi : 'from ' + lo + ' to ' + hi}, not ${show(n)}.`);
+          }
+          for (const [canon, alias] of [['repetition_penalty', 'repeat_penalty'], ['penalty_last_n', 'repeat_last_n']])
+            if (b[canon] !== undefined && b[canon] !== null && b[alias] !== undefined && b[alias] !== null)
+              add('error', 'phase-sampling-alias', key, { key: `phase_sampling.${ph}.${alias}` }, `"phase_sampling.${ph}" sets both ${canon} and ${alias}; serve refuses to start the model when both are set - keep one.`);
+        }
       }
     } else if (fields.has(key)) {
       const f = fields.get(key);

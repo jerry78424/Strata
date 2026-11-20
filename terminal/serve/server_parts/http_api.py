@@ -523,20 +523,17 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
         return cfg
 
 
-def sampling_defaults_from_config(cfg: dict) -> dict:
-    """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
-    a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
-    presence_penalty, repetition_penalty (also written repeat_penalty), frequency_penalty, penalty_last_n (also
-    repeat_last_n), seed.  The request's own fields
-    always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
-    A bad value refuses to start the server (a typo'd config should not quietly change sampling); unknown keys
-    are named at startup and ignored."""
+def _parse_sampling_fields(block, where: str) -> dict:
+    """One object of sampling fields read at `where` (the config's `sampling` block, or one phase_sampling phase):
+    llama.cpp aliases folded, values validated, a bad value refuses to start the server (a typo'd config should not
+    quietly change sampling), an unknown key named at startup and ignored. Shared by sampling_defaults_from_config
+    and phase_sampling_from_cfg so the two readers cannot drift apart."""
     out = {}
-    block = dict(cfg.get("sampling") or {})
+    block = dict(block or {})
     for alias, canon in SAMPLING_ALIASES.items():      # #1819: llama.cpp's names for the same two fields
         if block.get(alias) is not None:
             if block.get(canon) is not None:
-                raise SystemExit(f"[strata] config sampling: both {alias!r} and {canon!r} are set; they are the same "
+                raise SystemExit(f"[strata] {where}: both {alias!r} and {canon!r} are set; they are the same "
                                  f"setting, keep one")
             block[canon] = block.pop(alias)
     for key, value in block.items():
@@ -545,47 +542,47 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "temperature":
             if not number or value < 0:
-                raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
         elif key == "top_p":
             if not number or not 0 < value <= 1:
-                raise SystemExit(f"[strata] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected 0 < top_p <= 1")
             out[key] = float(value)
         elif key == "min_p":
             if not number or not 0 <= value <= 1:
-                raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
             if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: the sampled path takes an integer 1..64")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
-                raise SystemExit(f"[strata] config sampling.presence_penalty={value!r}: expected a number >= 0")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "frequency_penalty":
             if not number or value < 0:
-                raise SystemExit(f"[strata] config sampling.frequency_penalty={value!r}: expected a number >= 0")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "repetition_penalty":
             if not number or value <= 0:
-                raise SystemExit(f"[strata] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
             if not number or value != int(value) or value < 0:
-                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected a non-negative integer")
             out[key] = int(value)
         elif key == "seed":
             if not number or value != int(value) or value <= 0:
-                raise SystemExit(f"[strata] config sampling.seed={value!r}: expected a positive integer")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected a positive integer")
             out[key] = int(value)
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
             if not isinstance(value, dict):
-                raise SystemExit(f"[strata] config sampling.strata_tune={value!r}: expected an object")
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected an object")
             out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus")}
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool) and value != "auto":
-                raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true, "
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected true, "
                                  'false or "auto" (the default for requests that leave it out, when the engine has '
                                  "the vector)")
             out[key] = value
@@ -603,12 +600,23 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             out[key] = value
         elif key == "cvec_threshold":
             if not number or not math.isfinite(value):
-                raise SystemExit(f"[strata] config sampling.cvec_threshold={value!r}: expected a finite number "
+                raise SystemExit(f"[strata] {where}.{key}={value!r}: expected a finite number "
                                  "(the cvec auto gate, e.g. -0.9)")
             out[key] = float(value)
         else:
-            print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+            print(f"[strata] {where}.{key}={value!r}: unknown key, ignored", flush=True)
     return out
+
+
+def sampling_defaults_from_config(cfg: dict) -> dict:
+    """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
+    a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
+    presence_penalty, repetition_penalty (also written repeat_penalty), frequency_penalty, penalty_last_n (also
+    repeat_last_n), seed.  The request's own fields
+    always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
+    A bad value refuses to start the server (a typo'd config should not quietly change sampling); unknown keys
+    are named at startup and ignored."""
+    return _parse_sampling_fields(cfg.get("sampling"), "config sampling")
 
 
 SPLIT_KEYS = ("split_fallback", "split_engine_note")
@@ -742,6 +750,60 @@ def asks_greedy(*layers) -> bool:
         if t is not None:
             return isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0
     return False
+
+
+# the sampling fields the per-phase override accepts (canonical names; llama.cpp aliases fold through SAMPLING_ALIASES)
+PHASE_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
+                       "repetition_penalty", "penalty_last_n", "seed")
+
+
+def phase_sampling_from_cfg(value):
+    """The run config's `phase_sampling` key: true turns on the card's per-phase sampling (see MODEL_CARD_SAMPLING);
+    an object {"thinking": {...}, "answer": {...}} turns it on AND overrides the card's two sets field by field
+    (the config's `sampling` block, the shared Chat settings and the request still sit above it). Returns
+    (enabled, overrides). Fields validate through the same reader as the sampling block (_parse_sampling_fields:
+    ranges, aliases, refuse-to-start on a typo), so the two config readers cannot drift apart. temperature must be
+    > 0: a per-phase greedy is not a thing - ask temperature 0 through the request, the Chat shared defaults or the
+    config's sampling block, which fix both phases."""
+    if isinstance(value, bool):
+        return value, {}
+    if not isinstance(value, dict) or not any(k in value for k in ("thinking", "answer")):
+        raise SystemExit(f"[strata] config phase_sampling={value!r}: expected true or an object with a "
+                         '"thinking" and/or "answer" object ({"thinking": {"temperature": 0.9}})')
+    for k in value:                                   # the doctrine's unknown-key print, one level up: a typo'd phase says so
+        if k not in ("thinking", "answer"):
+            print(f"[strata] config phase_sampling.{k}={value[k]!r}: unknown phase, ignored (known: thinking, answer)", flush=True)
+    over = {}
+    for phase in ("thinking", "answer"):
+        block = value.get(phase)
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            raise SystemExit(f"[strata] config phase_sampling.{phase}={block!r}: expected an object of sampling fields")
+        clean = {}
+        for key, v in block.items():
+            if v is None:
+                continue
+            if key not in PHASE_SAMPLING_KEYS and key not in SAMPLING_ALIASES:
+                print(f"[strata] config phase_sampling.{phase}.{key}={v!r}: unknown key, ignored", flush=True)
+                continue
+            if key == "temperature" and isinstance(v, (int, float)) and not isinstance(v, bool) and v <= 0:
+                raise SystemExit(f"[strata] config phase_sampling.{phase}.temperature={v!r}: expected a number > 0 "
+                                 "(a per-phase greedy is not a thing: ask temperature 0 through the request, the Chat "
+                                 "shared defaults or the config's sampling block - those fix both phases)")
+            clean[key] = v
+        over[phase] = _parse_sampling_fields(clean, f"config phase_sampling.{phase}")
+    return True, over
+
+
+def effective_phase_sets(arch, phase_over=None) -> dict:
+    """The card's two sets as this service will actually use them: the dict form of phase_sampling replaces fields
+    per phase. /props publishes this under "model_card_sampling" - the manager gateway asks it so its defaults
+    never flatten a phase set, the user's own override fields included."""
+    sets = MODEL_CARD_SAMPLING.get(arch) or {}
+    over = phase_over or {}
+    return {"thinking": {**sets.get("thinking", {}), **(over.get("thinking") or {})},
+            "instruct": {**sets.get("instruct", {}), **(over.get("answer") or {})}}
 
 
 def default_model_name(cfg: dict) -> str:

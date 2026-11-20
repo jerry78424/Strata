@@ -83,6 +83,25 @@ test('every key setup itself writes into a run config is a known key, so a fresh
   assert.deepEqual(checkRunConfig(hy4Text), { ok: true, issues: [] });
 });
 
+test('phase_sampling accepts true and the override object, and refuses exactly what serve\'s own phase reader refuses (contract 2026-11-20: a checker that blesses what serve silently drops is how alias/range drift ships)', () => {
+  for (const good of [true, false, { thinking: { temperature: 0.9 } }, { answer: { temperature: 0.5, presence_penalty: 0.4 } },
+                      { thinking: { temperature: 0.9 }, answer: { top_k: 20, min_p: 0.05, seed: 7 } },
+                      { answer: { repeat_penalty: 1.2, repeat_last_n: 32 } }]) {   // aliases: serve folds them (SAMPLING_ALIASES)
+    assert.deepEqual(checkRunConfig(JSON.stringify({ phase_sampling: good })), { ok: true, issues: [] }, JSON.stringify(good));
+  }
+  for (const bad of [{}, [], 'yes', { thinking: 'hot' }, { thinking: { temperature: 0 } }, { thinking: { temperature: -1 } },
+                     { answer: { top_k: 2.7 } }, { answer: { top_k: 0 } }, { answer: { seed: 0 } }, { answer: { min_p: 5 } },
+                     { thinking: { top_p: 0 }, answer: { temperature: 0.5 } }, { garbage: { temperature: 1 } },
+                     { thinking: { repetition_penalty: 1.2, repeat_penalty: 1.3 } },        // serve SystemExits on the pair
+                     { answer: { penalty_last_n: 64, repeat_last_n: 32 } }]) {              // per-phase greedy and the sampling-block ranges
+    const r = checkRunConfig(JSON.stringify({ phase_sampling: bad }));
+    assert.equal(r.ok, false, `expected an error for ${JSON.stringify(bad)}`);
+  }
+  const unk = checkRunConfig(JSON.stringify({ phase_sampling: { thinking: { nonsense: 1 } } }));
+  assert.equal(unk.ok, true, 'an unknown field is serve\'s printed-and-ignored, not a refused start');
+  assert.equal(unk.issues[0].level, 'warning');
+});
+
 test('broken JSON is reported with its line, in plain words', () => {
   const text = '{\n  "args": ["--ple-io" "mmap"],\n  "port": 8080\n}';
   const result = checkRunConfig(text);

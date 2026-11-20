@@ -311,6 +311,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     clean_shared_defaults,
     default_model_name,
     desktop_vram_note,
+    effective_phase_sets,
     explicit_no_key,
     host_allowed,
     host_name,
@@ -325,6 +326,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     origin_allowed,
     origins_of,
     parse_config_text,
+    phase_sampling_from_cfg,
     read_config,
     mtp_greedy_default,
     request_asks_sampling,
@@ -4753,6 +4755,8 @@ class Service:
         self.inkling_cfg = {}                         # the run config (its inkling_image_max_mp and --vision-reader), for the cap that follows the engine's reader
         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.phase_sampling = False                  # opt-in: the card's answer set for the tokens after </think>
+        self.phase_over = {}                         # the dict form's per-phase card overrides: {"thinking": {...}, "answer": {...}}
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -6650,18 +6654,33 @@ class Service:
             self._mtp_greedy_said = True
             print("[strata] a request that names no sampling runs greedy on this model so its MTP drafts can run; send temperature / top_p / top_k "
                   "with the request, or a \"sampling\" block in the run config, for the model card's sampling", flush=True)
-        card = {} if mtp_greedy else model_card_sampling(
-            self.model_arch, thinking,
-            greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
-        )
+        greedy = asks_greedy(sampling, self.shared, self.sampling_defaults)
+        phase_on = self.phase_sampling and thinking and not greedy and not mtp_greedy   # a greedy request is left alone - the overrides included
+        card = {} if mtp_greedy else model_card_sampling(self.model_arch, thinking, greedy=greedy)
+        if phase_on and self.phase_over.get("thinking"):
+            card = {**card, **self.phase_over["thinking"]}   # the dict form: user fields replace the card's for this phase
         defaults = {**card, **self.sampling_defaults, **self.shared}
+        req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         if self.loop_direct_t1 and not thinking and not req_explicit_loop_passes:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
                 sampling = {**(sampling or {}), "loop_passes": 1}
+        # opt-in per-phase sampling: a thinking request keeps the card's thinking set for the reasoning and switches to
+        # its answer set after </think>; the dict form (phase_over) replaces card fields per phase, only while the
+        # feature is on.  A request, shared Chat setting or config block that already fixes a field fixes it in both
+        # phases, and a greedy request is left alone.
+        answer_sampling = None
+        phase_sampling = phase_on
+        if phase_sampling:
+            answer_defaults = {**model_card_sampling(self.model_arch, False, greedy=greedy), **self.phase_over.get("answer", {}),
+                               **self.sampling_defaults, **self.shared}
+            if answer_defaults:
+                answer_sampling = {**answer_defaults, **req_values}   # (with the dict form, answer_defaults can be the user's own fields alone)
+                phase_sampling = answer_sampling != sampling
+            else:
+                phase_sampling = False     # no card sets: both phases use the request's own sampling
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
@@ -6906,6 +6925,7 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
+                        boundary, phase_split = False, False  # the model's </think> was parsed; split at a clean point
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
                             # whole, once complete) can keep the stream silent for minutes while tokens are
@@ -6946,6 +6966,7 @@ class Service:
                                     break
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
+                                state_before, answered_before = parser.state, answered
                                 if inkling_special_ids is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
                                 else:
@@ -6991,6 +7012,12 @@ class Service:
                                     elif parser.state == "content" and parser.clean and not detok.pending() and not getattr(parser, "reasoning_now", False):    # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
                                         opens = True
                                         break
+                                if (phase_sampling and not boundary and not (answered and not answered_before)
+                                        and state_before in ("reasoning", "rcall") and parser.after_think):
+                                    boundary = True
+                                if boundary and parser.clean and not detok.pending() and not cancel.is_set():
+                                    phase_split = True
+                                    break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -7053,6 +7080,9 @@ class Service:
                             if want != tuple(float((sampling or {}).get(k) or 0)
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                                if answer_sampling is not None:
+                                    answer_sampling = {**answer_sampling, "temperature": want[0],
+                                                       "presence_penalty": want[1]}
                             prompt = recover_prompt
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
@@ -7106,9 +7136,13 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                if phase_sampling and answer_sampling is not None:
+                                    sampling = answer_sampling
+                                    phase_sampling = False
                                 finish = "length"
                                 continue
-                        if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
+                        if (held and not (wrap or opens) and not phase_split and not cancel.is_set()
+                                and finish != "stop" and not repeated
                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
@@ -7160,6 +7194,9 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    if phase_sampling and answer_sampling is not None:
+                                        sampling = answer_sampling
+                                        phase_sampling = False
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7171,8 +7208,27 @@ class Service:
                                     finish = "length"
                                     continue
                             break
-                        if not (wrap or opens) or cancel.is_set():
+                        if not (wrap or opens or phase_split) or cancel.is_set():
                             break
+                        if phase_split:
+                            # the model closed its own thinking: no wrap-up to inject.  Keep the template's blank line
+                            # before the answer (the forced-call path below does the same), then continue from the live
+                            # session with the card's answer set; the thinking budget no longer applies to the answer.
+                            extra = self.tok.encode("\n" * (2 - (len(tail) - len(tail.rstrip("\n")))), parse_special=True)
+                            if max_new - n - len(extra) < 1:
+                                break                       # no room left to answer: "length", as without a split
+                            for t in extra:
+                                n += 1
+                                raw_ids.append(t)
+                                evs = cut(parser.feed(detok.push(t)))
+                                self._note(n, evs, st, rate)
+                                for ev in evs:
+                                    yield "event", ev
+                            prompt = prompt + seg + extra
+                            budget = st["thinking_budget"] = None
+                            sampling = answer_sampling
+                            phase_sampling, phase_split = False, False
+                            continue
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
                         # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
                         # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
@@ -7217,6 +7273,9 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                        if phase_sampling and answer_sampling is not None:
+                            sampling = answer_sampling     # the wrap-up/forced opening ends the thinking
+                            phase_sampling = False
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -8883,6 +8942,11 @@ def make_handler(svc: Service):
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
+                     # the card's two sets as this service will use them (the dict form of phase_sampling replaces fields per
+                     # phase), not the params above (which fold in the config block and shared settings and answer only for
+                     # the thinking state): the manager gateway reads this so a gateway default is injected only where the
+                     # card is silent - never flattening the per-phase sets (phase_sampling)
+                     "model_card_sampling": effective_phase_sets(svc.model_arch, getattr(svc, "phase_over", None)),
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
@@ -10608,6 +10672,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    ps = cfg.get("phase_sampling")                          # opt-in per-phase card sampling, off by default; the dict form carries per-phase card overrides (see phase_sampling_from_cfg)
+    svc.phase_sampling, svc.phase_over = (False, {}) if ps is None else phase_sampling_from_cfg(ps)
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
