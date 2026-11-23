@@ -736,6 +736,22 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     return true;
 }
 
+bool ExpertCache::reset_empty(std::string& err) {
+    if (sealed_) { err = "ExpertCache: reset_empty on a sealed cache"; return false; }
+    if (base_ == nullptr) { err = "ExpertCache: reset_empty on a cache that is not open"; return false; }
+    std::fill(residency_.begin(), residency_.end(), kNotResident);
+    next_free_ = 0;
+    admitted_ = 0;
+    fills_ = 0;
+    // the same seed open()/open_sized() gives the layer cursors (R4.2g), so the refill admits as a start-up fill does
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        int64_t lo = 0, hi = 0;
+        layer_slot_range(l, lo, hi);
+        layer_next_[(size_t) l] = (int32_t) lo;
+    }
+    return true;
+}
+
 void ExpertCache::close() {
 #if defined(STRATA_USE_HIP)
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);

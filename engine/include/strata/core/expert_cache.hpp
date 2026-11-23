@@ -175,6 +175,13 @@ public:
     }
 #endif
 
+    /// RESET_PROFILE (a serve-mode measurement command): bring the cache back to the state just before the profile
+    /// fill - every slot free, the admission counters at their start.  The arena, the slots and their addresses stay
+    /// (the captured graphs and the verify plan hold pointers into it); the CALLER refills from the profile and
+    /// rebuilds any residency mirror it keeps.  False with `err` for a sealed cache (STRATA_EXPERT_NIBBLE: writing a
+    /// slot after the seal is the silent failure this class exists to prevent) or one that is not open.
+    bool reset_empty(std::string& err);
+
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
     /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer

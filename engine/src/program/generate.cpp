@@ -23799,6 +23799,97 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            if (line.rfind("RESET_PROFILE", 0) == 0) {   // between requests, like VRAM above: the cold-start measurement.
+                // The expert tier back to its start-up state from the profile FILE: the same model, the same prompt
+                // cache, the same slots and addresses - only the pool's contents and what the run learned are put
+                // back, so the next run pays a cold pool without paying a reload or a re-prefill.  The start-up fill
+                // (R4.2e) is the model: re-read the file, empty the cache, admit and copy the ranked pairs, read one
+                // slot back.  The file is read again so the caller can swap profiles between runs.  Anything the
+                // start-up fill does differently is REFUSED rather than approximated, and an engine without this
+                // command answers the fall-through's ERR line (below), which the caller treats as a refusal.
+                std::string rerr;
+                std::vector<std::pair<int32_t, int32_t>> prof2;
+                int64_t prof_slots = 0;
+                if (batch_on()) rerr = "RESET_PROFILE: not while batch slots are decoding";
+                else if (o.expert_profile.empty()) rerr = "RESET_PROFILE: the engine did not start with --expert-profile";
+                else if (!xcache.valid()) rerr = "RESET_PROFILE: there is no expert cache to reset";
+                else if (!stages.empty()) rerr = "RESET_PROFILE: not with a layer split or a second GPU";
+                else if (nib::any_on()) rerr = "RESET_PROFILE: not with STRATA_EXPERT_NIBBLE";
+                else if (srcp == nullptr) rerr = "RESET_PROFILE: no expert source is open";
+                // the save (periodic AND the QUIT one) ranks by the heat and the resident set as "where the swaps
+                // left the cache" - a reset pool would have the file say something the cache no longer does, so any
+                // card whose save is ON refuses. The predicate is the heat's own gate (the save PATH, not
+                // --expert-profile-save-every, whose default of 10 counts cards that never save); the A/B arms
+                // strip the save path before the engine starts, so the standard cold card passes
+                else if (!o.expert_profile_save.empty()) rerr = "RESET_PROFILE: not with --expert-profile-save";
+                else if (src.complement_ready()) rerr = "RESET_PROFILE: not with the resident low-RAM mode";
+                else if (peer.valid()) rerr = "RESET_PROFILE: not with --peer-device";
+                else if (std::any_of(pf_parts.begin(), pf_parts.end(),
+                                     [](const PfPart& p) { return !p.lent.empty(); }))
+                    rerr = "RESET_PROFILE: a prompt's loan is still out";
+                // THE BETWEEN-REQUEST RULE THE VRAM COMMAND FOLLOWS (above): the tier's swaps in flight land FIRST -
+                // adapt_tick(true) would be a NO-OP on the default blocking tier (its pending copies sit between
+                // requests until the next window applies them), so: the verify commit, the quiesce, the device sync.
+                // Everything here runs before the table is touched, so a failure refuses with the cache untouched.
+                else if (!ver.wait_commit(rerr)) rerr = "RESET_PROFILE: " + rerr;
+                else {
+                    adapt_quiesce();
+                    if (cudaDeviceSynchronize() != cudaSuccess)
+                        rerr = std::string("RESET_PROFILE: ") + cudaGetErrorString(cudaGetLastError());
+                }
+                if (!rerr.empty()) { /* refused above; the cache was not touched */ }
+                else if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, prof2, prof_slots, rerr))
+                    rerr = "RESET_PROFILE: " + rerr;
+                else if (prof2.empty()) rerr = "RESET_PROFILE: the profile ranks nothing";
+                else if (!xcache.reset_empty(rerr)) rerr = "RESET_PROFILE: " + rerr;
+                else {
+                    const bool per_layer = xcache.per_layer_admission();
+                    const int64_t want = per_layer ? (int64_t) prof2.size()
+                                                   : std::min<int64_t>((int64_t) prof2.size(), xcache.slots());
+                    int64_t filled = 0;
+                    uint64_t filled_bytes = 0;
+                    for (int64_t i = 0; i < want; ++i) {
+                        const int32_t slot = xcache.admit(prof2[(size_t) i].first, prof2[(size_t) i].second);
+                        if (slot == strata::core::kNotResident) { if (per_layer) continue; break; }
+                        const uint8_t* b = srcp->blob_stable(prof2[(size_t) i].first, prof2[(size_t) i].second);
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(prof2[(size_t) i].first);
+                        if (b == nullptr || !xcache.fill_slot_blocking(slot, b, rerr, nb)) {
+                            rerr = "RESET_PROFILE: pair " + std::to_string(i) + ": " + rerr;
+                            break;
+                        }
+                        filled_bytes += (uint64_t) nb;
+                        ++filled;
+                    }
+                    // one slot read back and compared, as at start-up: a residency table right about indices and
+                    // wrong about bytes produces a plausible token, so the reset reports failure rather than a pool
+                    // that may not hold the experts it claims
+                    if (rerr.empty() && filled > 0 &&
+                        !xcache.verify_slot(xcache.slot_of(prof2[0].first, prof2[0].second),
+                                            srcp->blob_stable(prof2[0].first, prof2[0].second), rerr,
+                                            (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(prof2[0].first)))
+                        rerr = "RESET_PROFILE: " + rerr;
+                    // the device mirror of the table (the graphs read it) is rebuilt WHETHER the refill completed
+                    // or not: a half-refilled cache under the PRE-reset table is the silent wrong-expert failure,
+                    // while under a rebuilt one every read says what the cache actually holds. The ERR below stops
+                    // the campaign; the serve stays self-consistent for whatever client reads it next.
+                    if (!host_res.empty()) {
+                        for (int64_t l = 0; l < g.n_layers; ++l)            // rebuilt from the cache, as at 11109, and
+                            for (int64_t e = 0; e < g.n_expert; ++e)        // pushed - the captured graphs hold the
+                                host_res[(size_t) (l * g.n_expert + e)] = xcache.slot_of(l, e);   // pointer, not the bytes
+                        if (d_res != nullptr && res_put(d_res) != cudaSuccess && rerr.empty())
+                            rerr = "RESET_PROFILE: the device residency table could not be staged";
+                    }
+                    if (rerr.empty()) {
+                        if (!drive.d.usage.empty()) drive.d.usage.assign(drive.d.usage.size(), 0.0f);  // the adaptive
+                        if (!heat.empty()) heat.assign(heat.size(), 0.0);                             // tier starts cold
+                        if (d_hit_count != nullptr) (void) cudaMemset(d_hit_count, 0, sizeof(int32_t));  // and the hits too
+                        std::printf("RPROF prefilled=%lld bytes=%lld\n", (long long) filled, (long long) filled_bytes);
+                    }
+                }
+                if (!rerr.empty()) std::printf("ERR %s\n", rerr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {

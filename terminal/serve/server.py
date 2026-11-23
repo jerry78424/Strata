@@ -1573,6 +1573,38 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    def reset_profile(self, timeout: float = 600.0) -> dict:
+        """`RESET_PROFILE` between requests (the caller holds the service's FIFO): the engine empties its expert
+        cache and refills it from the profile file - the pool back at its start-up state while the model, the
+        prompt cache and the loaded weights stay, so the next run pays a cold pool without paying a reload or a
+        re-prefill.  -> the engine's figures (prefilled, bytes); raises ValueError with the engine's reason (an
+        engine without the command answers its fall-through ERR line, which reads as a refusal), EngineDied when
+        it ended."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        with self._exclusive_control():
+            self.proc.stdin.write("RESET_PROFILE\n")
+            self.proc.stdin.flush()
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the RESET_PROFILE command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or "the engine refused the RESET_PROFILE command")
+                if line.startswith("RPROF "):
+                    out = {}
+                    for kv in line.split()[1:]:
+                        k, _, v = kv.partition("=")
+                        out[k] = int(v) if v.lstrip("-").isdigit() else v
+                    return out
+                if time.time() > deadline:
+                    raise EngineDied("the engine did not answer the RESET_PROFILE command")
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
@@ -5648,6 +5680,30 @@ class Service:
                 ctl.release()
             self.fifo.release()
 
+    def reset_profile(self) -> dict:
+        """POST /v1/profile-reset (the cold-start measurement): the expert pool back to the profile's start-up
+        state, applied between requests - a request that is running finishes first.  The model, the prompt cache
+        and the weights stay loaded and the prompt cache keeps its rows: only the expert tier and what the run
+        learned (the adaptive counts, the profile-save heat) are put back, so the next run measures a cold pool
+        without the reload or the re-prefill.  An engine that cannot do it answers with the refusal's reason.
+        -> {"status": ok, prefilled, bytes}."""
+        if not hasattr(self.engine, "reset_profile"):
+            raise ValueError("this engine cannot reset its expert profile")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            # not loaded is a REFUSAL, not a 200: the pool is filled from the profile at load, and a caller that
+            # measured "cold" after such a reply would in fact measure a reload with a cold prompt cache while its
+            # label promised the warm one - the number would be wrong wearing the right name.
+            if not self.loaded():
+                raise ValueError("the model is not loaded - the pool is filled from the profile at load, there is nothing to reset")
+            out = self.engine.reset_profile()
+            print(f"[strata] profile reset: {out.get('prefilled')} experts refilled "
+                  f"({round((out.get('bytes') or 0) / 1048576)} MiB)", flush=True)
+            return {"status": "ok", **out}
+        finally:
+            self.fifo.release()
+
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -8769,6 +8825,14 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path == "/v1/profile-reset":             # the cold-start measurement: the expert pool back to the profile's start-up state
+                    if not self._own_page("the expert profile can be reset"):
+                        return
+                    try:
+                        self._json(200, svc.reset_profile())
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
