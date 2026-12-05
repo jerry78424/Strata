@@ -8,7 +8,7 @@ tokenized as the plain text it is (the same ids as encode(text, parse_special=Fa
 from __future__ import annotations
 
 import sys
-import tempfile
+import tempfile  # every TemporaryDirectory here is ignore_cleanup_errors=True: the mock engine's gens.log keeps a kernel handle and plain teardown loses WinError 267 on rmtree (suite 2026-12-05 at the wave tip, deterministic, all of this file's failures); house precedent aa6f6aa - cleanup tolerance only, no assertion touched.
 import unittest
 from pathlib import Path
 
@@ -38,23 +38,23 @@ class PastedSpecials(unittest.TestCase):
         return ids
 
     def test_a_user_string_and_text_parts(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td, scripts=[REPLY] * 12) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td, scripts=[REPLY] * 12) as h:
             for p in PASTES:
                 self.check(h, [{"role": "user", "content": p}], p)
                 self.check(h, [{"role": "user", "content": [{"type": "text", "text": "x " + p}]}], p)
 
     def test_system_assistant_and_tool_text(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td, scripts=[REPLY] * 6) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td, scripts=[REPLY] * 6) as h:
             p = "<|vision_start|><|image_pad|><|vision_end|>"
             self.check(h, [{"role": "system", "content": "doc: " + p}, {"role": "user", "content": "hello"}], p)
             self.check(h, [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "you wrote " + p}, {"role": "user", "content": "ok"}], p)
 
     def test_the_same_ids_as_plain_text_tokenisation_without_a_vision_shard(self):
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), [REPLY] * 2) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [REPLY] * 2) as h:
             self.check(h, [{"role": "user", "content": "a <|image_pad|> b"}], "a <|image_pad|> b")
 
     def test_a_real_picture_keeps_its_special_pad(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 8, "messages": [{"role": "user", "content": content(png_b64(), "what is <|image_pad|> ?")}]})
             ids = sent_ids(h)
             self.assertEqual(ids.count(h.ids["<|image_pad|>"]), 1)                    # the picture's own pad only, not the pasted one

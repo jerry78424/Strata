@@ -15,7 +15,7 @@ import http.server
 import json
 import os
 import sys
-import tempfile
+import tempfile  # every TemporaryDirectory here is ignore_cleanup_errors=True: the mock engine's gens.log keeps a kernel handle and plain teardown loses WinError 267 on rmtree (suite 2026-12-05 at the wave tip, deterministic, all of this file's failures); house precedent aa6f6aa - cleanup tolerance only, no assertion touched.
 import threading
 import unittest
 import urllib.parse
@@ -57,7 +57,7 @@ def image_keys(h, n=-1) -> list[str]:
 
 class OpenAIPictures(unittest.TestCase):
     def test_a_data_url_becomes_a_file_one_pad_and_a_counted_picture(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             info = get_json(h.base + "/v1/status")["ling32"]
             self.assertTrue(info["images"])                                      # INFO said images=1
             r = post_json(f"{h.base}/v1/chat/completions", {"model": "ling-3.2-air", "max_tokens": 16, "messages": [{"role": "user", "content": content(png_b64())}]})
@@ -74,13 +74,13 @@ class OpenAIPictures(unittest.TestCase):
             self.assertEqual(r["usage"]["total_tokens"], r["usage"]["prompt_tokens"] + r["usage"]["completion_tokens"])
 
     def test_the_file_is_gone_after_the_request(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 8, "messages": [{"role": "user", "content": content(png_b64())}]})
             path = Path(urllib.parse.unquote(image_keys(h)[0]))
             self.assertFalse(path.exists(), "the picture file of a finished request is deleted")
 
     def test_two_pictures_keep_their_order_and_a_text_request_has_no_key(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             b64 = png_b64()
             other = base64.b64encode(_make_png_bytes() + b"\x00").decode("ascii")       # a different file name (the name carries the content's hash)
             r = post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 8, "messages": [{"role": "user", "content": [
@@ -95,7 +95,7 @@ class OpenAIPictures(unittest.TestCase):
             self.assertNotIn(h.ids["<|image_pad|>"], sent_ids(h))
 
     def test_streaming_works_with_a_picture(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             events = post_sse(f"{h.base}/v1/chat/completions", {"max_tokens": 16, "messages": [{"role": "user", "content": content(png_b64())}], "stream_options": {"include_usage": True}})
             text = "".join((e["choices"][0]["delta"].get("content") or "") for e in events if e.get("choices"))
             self.assertEqual(text, "I see a picture.")
@@ -105,7 +105,7 @@ class OpenAIPictures(unittest.TestCase):
 
     def test_a_picture_with_thinking_on_and_tools_still_renders(self):
         tools = [{"type": "function", "function": {"name": "look", "description": "look", "parameters": {"type": "object", "properties": {}}}}]
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 8, "reasoning_effort": "high", "tools": tools, "messages": [{"role": "user", "content": content(png_b64())}]})
             head, prompt = h.gens()[0]
             self.assertIn("<|vision_start|><|image_pad|><|vision_end|>", prompt)
@@ -129,7 +129,7 @@ class OpenAIPictures(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}/cat.png"
-            with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
                 body = {"max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "x"}]}]}
                 r = post_json(f"{h.base}/v1/chat/completions", body)
                 self.assertEqual(len(image_keys(h)), 1)
@@ -140,7 +140,7 @@ class OpenAIPictures(unittest.TestCase):
 
 class OtherDialects(unittest.TestCase):
     def test_anthropic_image_block(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             r = post_json(f"{h.base}/v1/messages", {"model": "ling-3.2-air", "max_tokens": 16, "messages": [{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64()}}, {"type": "text", "text": "What is this?"}]}]})
             u = r["usage"]
@@ -150,7 +150,7 @@ class OtherDialects(unittest.TestCase):
             self.assertEqual(r["content"][0]["text"], "I see a picture.")
 
     def test_responses_input_image(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td) as h:
             r = post_json(f"{h.base}/v1/responses", {"model": "ling-3.2-air", "max_output_tokens": 16, "input": [{"role": "user", "content": [
                 {"type": "input_image", "image_url": f"data:image/png;base64,{png_b64()}"}, {"type": "input_text", "text": "What is this?"}]}]})
             self.assertEqual(r["usage"]["input_tokens"], len(sent_ids(h)) + IMAGE_TOKENS)
@@ -159,7 +159,7 @@ class OtherDialects(unittest.TestCase):
 
 class WithoutThePictureReader(unittest.TestCase):
     def test_an_engine_without_the_vision_shard_says_so_in_a_400(self):
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), [REPLY]) as h:               # no --vision, no images=1
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [REPLY]) as h:               # no --vision, no images=1
             self.assertFalse(get_json(h.base + "/v1/status")["ling32"]["images"])
             code, body = post_error(f"{h.base}/v1/chat/completions", {"max_tokens": 8, "messages": [{"role": "user", "content": content(png_b64())}]})
             self.assertEqual(code, 400)
@@ -168,7 +168,7 @@ class WithoutThePictureReader(unittest.TestCase):
 
     def test_the_vision_option_is_taken_out_when_the_engine_cannot_read_pictures(self):
         from serve import ling32_kind
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             mock = TERMINAL / "tools" / "ling32_mock_engine.py"
             exe = Path(td) / ("strata-ling32.bat" if os.name == "nt" else "strata-ling32")
             exe.write_text(f'@echo off\r\n"{sys.executable}" "{mock}" %*\r\n' if os.name == "nt" else f'#!/bin/sh\nexec "{sys.executable}" "{mock}" "$@"\n', encoding="utf-8")
@@ -197,7 +197,7 @@ class WithoutThePictureReader(unittest.TestCase):
 
 class EngineErrors(unittest.TestCase):
     def test_an_engine_error_about_a_picture_is_a_plain_error_and_the_next_request_works(self):
-        with tempfile.TemporaryDirectory() as td, vision_harness(td, env={"LING32_MOCK_PAD_ID": "1"}) as h:     # a pad id the template never writes: the engine counts 0 pads for 1 file
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(td, env={"LING32_MOCK_PAD_ID": "1"}) as h:     # a pad id the template never writes: the engine counts 0 pads for 1 file
             try:
                 post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 8, "messages": [{"role": "user", "content": content(png_b64())}]})
                 self.fail("the engine's ERR image was swallowed")

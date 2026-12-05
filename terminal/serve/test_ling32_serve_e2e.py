@@ -15,7 +15,7 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
+import tempfile  # every TemporaryDirectory here is ignore_cleanup_errors=True: the mock engine's gens.log keeps a kernel handle and plain teardown loses WinError 267 on rmtree (suite 2026-12-05 at the wave tip, deterministic, all of this file's failures); house precedent aa6f6aa - cleanup tolerance only, no assertion touched.
 import time
 import unittest
 import urllib.error
@@ -181,7 +181,7 @@ class Harness:
 
 class LingServeE2E(unittest.TestCase):
     def test_thinking_off_by_default_and_the_gen_keys(self):
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), ["Hello there!" + ROLE_END]) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["Hello there!" + ROLE_END]) as h:
             r = post_json(f"{h.base}/v1/chat/completions", {"model": "ling-3.2-air", "messages": [{"role": "user", "content": "Say hi"}]})
             msg = r["choices"][0]["message"]
             self.assertEqual(msg["content"], "Hello there!")
@@ -199,7 +199,7 @@ class LingServeE2E(unittest.TestCase):
     def test_thinking_on_per_request_reasoning_content(self):
         script = "Plan: call nothing.</think>\n\nThe answer is 4." + ROLE_END
         for body_extra, label in (({"reasoning_effort": "high"}, "reasoning_effort"), ({"chat_template_kwargs": {"enable_thinking": True}}, "chat_template_kwargs")):
-            with tempfile.TemporaryDirectory() as td, Harness(Path(td), [script]) as h:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [script]) as h:
                 r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "2+2?"}], **body_extra})
                 msg = r["choices"][0]["message"]
                 self.assertEqual(msg.get("reasoning_content", "").strip(), "Plan: call nothing.", label)
@@ -210,7 +210,7 @@ class LingServeE2E(unittest.TestCase):
 
     def test_thinking_stream_reasoning_deltas(self):
         script = "Let me think.</think>Done." + ROLE_END
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), [script]) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [script]) as h:
             events = post_sse(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "go"}], "reasoning_effort": "medium"})
             deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
             self.assertEqual("".join(d.get("reasoning_content") or "" for d in deltas).strip(), "Let me think.")
@@ -222,7 +222,7 @@ class LingServeE2E(unittest.TestCase):
 
     def test_config_thinking_on_is_the_default_and_a_request_wins(self):
         scripts = ["Think A.</think>Answer A." + ROLE_END, "Answer B." + ROLE_END]
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), scripts, thinking="on") as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts, thinking="on") as h:
             r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "a"}]})
             self.assertEqual(r["choices"][0]["message"].get("reasoning_content", "").strip(), "Think A.")
             self.assertTrue(h.gens()[0][1].endswith("<think>"))
@@ -233,7 +233,7 @@ class LingServeE2E(unittest.TestCase):
     def test_tool_call_non_stream_and_stream(self):
         scripts = ["I'll look it up.\n" + CALL + ROLE_END] * 2
         body = {"messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": TOOLS}
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), scripts) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
             r = post_json(f"{h.base}/v1/chat/completions", body)
             ch = r["choices"][0]
             self.assertEqual(ch["finish_reason"], "tool_calls")
@@ -260,7 +260,7 @@ class LingServeE2E(unittest.TestCase):
 
     def test_tool_result_goes_back_in_ling_spelling_and_a_second_call(self):
         scripts = [CALL + ROLE_END, "It is sunny in Paris." + ROLE_END]
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), scripts) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
             first = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": TOOLS})
             call = first["choices"][0]["message"]["tool_calls"][0]
             second = post_json(f"{h.base}/v1/chat/completions", {"tools": TOOLS, "messages": [
@@ -274,7 +274,7 @@ class LingServeE2E(unittest.TestCase):
     def test_forced_tool_call_opens_the_reply_in_ling_spelling(self):
         # thinking off: the forced opening ends the prompt; the engine continues with the arguments
         script = "\n<arg_key>city</arg_key>\n<arg_value>Rome</arg_value>\n</tool_call>" + ROLE_END
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), [script]) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [script]) as h:
             r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "Weather?"}], "tools": TOOLS,
                                                            "tool_choice": {"type": "function", "function": {"name": "get_weather"}}})
             ch = r["choices"][0]
@@ -284,7 +284,7 @@ class LingServeE2E(unittest.TestCase):
 
     def test_anthropic_messages_thinking_block_and_tool_use(self):
         scripts = ["Need the weather.</think>" + CALL + ROLE_END, "Just text." + ROLE_END]
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), scripts) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
             r = post_json(f"{h.base}/v1/messages", {"max_tokens": 512, "tools": [{"name": "get_weather", "description": "w", "input_schema": TOOLS[0]["function"]["parameters"]}],
                                                     "thinking": {"type": "enabled", "budget_tokens": 4000}, "messages": [{"role": "user", "content": "Weather in Paris?"}]})
             blocks = {b["type"]: b for b in r["content"]}
@@ -303,7 +303,7 @@ class LingServeE2E(unittest.TestCase):
     def test_responses_api_function_call_and_stream(self):
         scripts = [CALL + ROLE_END] * 2
         body = {"input": "Weather in Paris?", "tools": [{"type": "function", "name": "get_weather", "description": "w", "parameters": TOOLS[0]["function"]["parameters"]}]}
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), scripts) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
             r = post_json(f"{h.base}/v1/responses", body)
             calls = [o for o in r["output"] if o.get("type") == "function_call"]
             self.assertEqual(len(calls), 1)
@@ -313,7 +313,7 @@ class LingServeE2E(unittest.TestCase):
             self.assertIn("response.completed", [e.get("type") for e in events])
 
     def test_refusals_are_400s_and_nothing_is_sent_to_the_engine(self):
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), ["x" + ROLE_END]) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["x" + ROLE_END]) as h:
             base = {"messages": [{"role": "user", "content": "hi"}]}
             for extra, word in (({"logprobs": True, "top_logprobs": 2}, "logprobs"), ({"min_p": 0.1}, "min_p"), ({"presence_penalty": 0.5}, "presence_penalty"),
                                 ({"frequency_penalty": 0.5}, "frequency_penalty"), ({"logit_bias": {"5": -10}}, "logit_bias")):
@@ -324,7 +324,7 @@ class LingServeE2E(unittest.TestCase):
             post_json(f"{h.base}/v1/chat/completions", {**base, "presence_penalty": 0, "frequency_penalty": 0, "min_p": 0})     # the "off" values are fine
 
     def test_model_names(self):
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), ["ok" + ROLE_END]) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + ROLE_END]) as h:
             for name in ("ling-3.2-air-sq-96", "ling-3.2-air", "gpt-4"):
                 r = post_json(f"{h.base}/v1/chat/completions", {"model": name, "messages": [{"role": "user", "content": "hi"}]})
                 self.assertEqual(r["choices"][0]["message"]["content"], "ok", name)
@@ -332,7 +332,7 @@ class LingServeE2E(unittest.TestCase):
 
     def test_stats_tier_experts_lookahead_and_speed(self):
         env = {"LING32_MOCK_STAT": "prefetch_hit=0.37 h2d_mb_per_tok=212.5 ssd_mb_per_tok=0 decode_tps=61.5 prefill_tps=480.2"}
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), ["a longer reply for the speed" + ROLE_END], tier="hybrid", env=env) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["a longer reply for the speed" + ROLE_END], tier="hybrid", env=env) as h:
             idle = get_json(f"{h.base}/metrics")["engine"]["ling32"]
             self.assertEqual(idle["tier"], "B")
             self.assertEqual(idle["experts"], {"vram_ranks": 131, "ram_ranks": 381, "ssd_ranks": 0, "dyn_slots": 672})
@@ -348,10 +348,10 @@ class LingServeE2E(unittest.TestCase):
             self.assertEqual(st["tier"], "B")
             self.assertEqual(st["last_request"]["decode_tok_s"], 61.5)
             # tier A: the numbers a resident engine has (no lookahead)
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), ["ok" + ROLE_END], tier="vram") as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + ROLE_END], tier="vram") as h:
             a = get_json(f"{h.base}/v1/status")["ling32"]
             self.assertEqual((a["tier"], a["experts"]["ssd_ranks"], a["prefetch"]), ("A", 0, False))
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), ["ok" + ROLE_END], tier="nvme") as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + ROLE_END], tier="nvme") as h:
             c = get_json(f"{h.base}/v1/status")["ling32"]
             self.assertEqual((c["tier"], c["experts"]["ssd_ranks"] > 0), ("C", True))
 
