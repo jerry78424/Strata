@@ -23815,6 +23815,14 @@ int main(int argc, char** argv) {
                 else if (!xcache.valid()) rerr = "RESET_PROFILE: there is no expert cache to reset";
                 else if (!stages.empty()) rerr = "RESET_PROFILE: not with a layer split or a second GPU";
                 else if (nib::any_on()) rerr = "RESET_PROFILE: not with STRATA_EXPERT_NIBBLE";
+#if defined(STRATA_HAVE_Q4S)
+                // Q4S (.strata): the start-up fill copies the per-expert slabs (the 2-arg blob_bytes) through
+                // blob_parts/fill_slot_queued_parts - the loop below copies one blob at the LAYER-MAX size (the
+                // 1-arg blob_bytes) with fill_slot_blocking, the same class of approximation the nibble line
+                // refuses, and RPROF's bytes= would over-report.  Refused beside the nibble's, like every fill
+                // that differs from the start-up one.
+                else if (strata::kernels::cpu::expert_layout().sk) rerr = "RESET_PROFILE: not with a Q4S (.strata) pack";
+#endif
                 else if (srcp == nullptr) rerr = "RESET_PROFILE: no expert source is open";
                 // the save (periodic AND the QUIT one) ranks by the heat and the resident set as "where the swaps
                 // left the cache" - a reset pool would have the file say something the cache no longer does, so any
