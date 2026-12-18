@@ -6441,8 +6441,11 @@ class SilentEngine(unittest.TestCase):
         signals, so there the same numbers are plain numbers (engines.engine_exit_words / engine_crashed look at os.name, and death_note at sys.platform), which is right for a
         Windows PC and why the tests that pin the signal wording have to describe the Linux PC on every host, as the tests for the Windows words describe the Windows one (_on_windows)."""
         from unittest import mock
+        import enum
+        import signal as signal_mod
         from serve.server_parts import engines
         real_os = engines.os
+        real_strsignal = signal_mod.strsignal
 
         class PosixOs:
             name = "posix"
@@ -6450,7 +6453,21 @@ class SilentEngine(unittest.TestCase):
             def __getattr__(self, attr):
                 return getattr(real_os, attr)
 
-        for patch in (mock.patch.object(sys, "platform", "linux"), mock.patch.object(engines, "os", PosixOs())):
+        class PosixSignals(enum.IntEnum):     # the POSIX numbers: Windows' signal.SIGABRT is 22 and its Signals has no member 6, while a POSIX engine that aborts exits -6 - server.py's #9850 abort branch compares the exit status to signal.SIGABRT and engines.engine_exit_words names it through Signals, so the Linux PC has to be described with Linux numbers here too
+            SIGILL = 4
+            SIGABRT = 6
+            SIGBUS = 7
+            SIGFPE = 8
+            SIGKILL = 9
+            SIGSEGV = 11
+            SIGTERM = 15
+
+        def posix_strsignal(sig):
+            return "Aborted" if int(sig) == 6 else real_strsignal(sig)
+
+        for patch in (mock.patch.object(sys, "platform", "linux"), mock.patch.object(engines, "os", PosixOs()),
+                      mock.patch.object(signal_mod, "SIGABRT", 6), mock.patch.object(signal_mod, "Signals", PosixSignals),
+                      mock.patch.object(signal_mod, "strsignal", posix_strsignal)):
             patch.start()
             self.addCleanup(patch.stop)
 
